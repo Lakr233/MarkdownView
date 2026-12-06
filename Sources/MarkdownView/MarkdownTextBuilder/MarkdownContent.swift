@@ -230,6 +230,15 @@ public final class MarkdownContent: @unchecked Sendable {
     }
 
     @MainActor
+    func hasCachedPureBlocks(
+        theme: MarkdownTheme,
+        decorationKey: AnyHashable,
+    ) -> Bool {
+        guard let tables = renderCacheStorage?.pureBlocks else { return false }
+        return tables.contains { $0.theme == theme && $0.decorationKey == decorationKey }
+    }
+
+    @MainActor
     func invalidateRenderCache() {
         renderCacheStorage = nil
     }
@@ -242,7 +251,9 @@ public final class MarkdownContent: @unchecked Sendable {
     public func prewarm(theme: MarkdownTheme = .default) {
         guard !blocks.isEmpty else { return }
         let key = MarkdownTextView.defaultInlineDecorationCacheKey
-        if cachedDocumentRender(theme: theme, decorationKey: key) != nil {
+        if cachedDocumentRender(theme: theme, decorationKey: key) != nil
+            || hasCachedPureBlocks(theme: theme, decorationKey: key)
+        {
             return
         }
         TextBuilder.prewarm(content: self, theme: theme, decorationKey: key)

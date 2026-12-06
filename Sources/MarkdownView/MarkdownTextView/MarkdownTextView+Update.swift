@@ -93,6 +93,10 @@ extension MarkdownTextView {
             }
         }
 
+        if artifacts.subviews.isEmpty, !contextViewLocations.isEmpty {
+            contextViewLocations.removeAll(keepingCapacity: true)
+        }
+
         if !oldViews.isEmpty {
             if artifacts.subviews.isEmpty {
                 for goneView in oldViews {
