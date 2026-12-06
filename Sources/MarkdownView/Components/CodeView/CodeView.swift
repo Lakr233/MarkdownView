@@ -13,10 +13,13 @@ final class CodeView: PlatformView {
 
     var theme: MarkdownTheme = .default {
         didSet {
+            guard oldValue != theme else { return }
             languageLabel.font = theme.fonts.code
             applyBackgroundColors()
             textView.selectionBackgroundColor = theme.colors.selectionBackground
-            updateLineNumberView()
+            if !content.isEmpty {
+                updateLineNumberView()
+            }
             if oldValue.fonts.code != theme.fonts.code
                 || oldValue.colors.code != theme.colors.code
                 || oldValue.syntax != theme.syntax
@@ -28,7 +31,10 @@ final class CodeView: PlatformView {
 
     var language: String = "" {
         didSet {
-            languageLabel.text = language.isEmpty ? "</>" : language
+            let displayText = language.isEmpty ? "</>" : language
+            if languageLabel.text != displayText {
+                languageLabel.text = displayText
+            }
             // The label is sized in layout.
             if oldValue != language {
                 resetCopyFeedback()
@@ -55,9 +61,8 @@ final class CodeView: PlatformView {
             }
             guard oldValue != content || needsTextRebuild else { return }
             needsTextRebuild = false
-            cachedLineCount = max(content.components(separatedBy: .newlines).count, 1)
+            cachedLineCount = CodeViewConfiguration.lineCount(in: content)
             textView.attributedText = highlightMap.apply(to: content, with: theme)
-            lineNumberView.updateForContent(content)
             updateLineNumberView()
             // A line can grow without the frame changing, and the text
             // view and scroll extent are sized in layout.

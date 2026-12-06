@@ -5,34 +5,66 @@
 //  Created by 秋星桥 on 7/9/25.
 //
 
-import Combine
 import Foundation
 import Litext
+import QuartzCore
 
 extension MarkdownTextView {
-    func resetCombine() {
-        cancellables.forEach { $0.cancel() }
-        cancellables.removeAll()
+    /// Whether this instance is guaranteed to use the default identity
+    /// `decorate(inlineText:theme:)` implementation.
+    var usesDefaultInlineDecoration: Bool {
+        let runtimeType = type(of: self)
+        return runtimeType == MarkdownTextView.self || runtimeType == MarkdownStreamView.self
+    }
 
-        NotificationCenter.default
-            .publisher(for: CodeHighlighter.highlightDidUpdateNotification)
-            .sink { [weak self] notification in
-                guard let self else { return }
-                // One shared notification reaches every view on screen, so a
-                // code block finishing in one message used to rebuild all of
-                // them. A notification that does not name the blocks it
-                // finished still means a rebuild — it could be any of them.
-                guard let keys = notification.userInfo?[CodeHighlighter.highlightedKeysUserInfoKey]
-                    as? Set<Int>
-                else {
-                    // A highlight colours text it already laid out.
-                    use(content, resizes: false)
-                    return
+    /// Cache key for `MarkdownContent`'s rendered-document & pure-block cache,
+    /// or `nil` for subclasses with unkeyed `decorate(inlineText:theme:)`.
+    var effectiveInlineDecorationCacheKey: AnyHashable? {
+        if let customKey = inlineDecorationCacheKey {
+            return customKey
+        }
+        return usesDefaultInlineDecoration ? Self.defaultInlineDecorationCacheKey : nil
+    }
+
+    /// Registers the `CodeHighlighter` notification observer lazily once this
+    /// view renders at least one code block, and keeps it alive for the view's
+    /// lifetime instead of tearing down and re-registering on every update.
+    func ensureHighlightObserverIfNeeded() {
+        guard highlightObserver == nil else { return }
+        let keysUserInfoKey = CodeHighlighter.highlightedKeysUserInfoKey
+        highlightObserver = NotificationCenter.default.addObserver(
+            forName: CodeHighlighter.highlightDidUpdateNotification,
+            object: nil,
+            queue: nil,
+        ) { [weak self] notification in
+            let keys = notification.userInfo?[keysUserInfoKey] as? Set<Int>
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleHighlightDidUpdate(keys: keys)
                 }
-                guard !renderedHighlightKeys.isDisjoint(with: keys) else { return }
-                applyFinishedHighlights(keys)
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleHighlightDidUpdate(keys: keys)
+                    }
+                }
             }
-            .store(in: &cancellables)
+        }
+    }
+
+    private func handleHighlightDidUpdate(keys: Set<Int>?) {
+        // One shared notification reaches every view on screen, so a
+        // code block finishing in one message used to rebuild all of
+        // them. A notification that does not name the blocks it
+        // finished still means a rebuild — it could be any of them.
+        guard let keys else {
+            guard !renderedHighlightKeys.isEmpty else { return }
+            // A highlight colours text it already laid out.
+            use(content, resizes: false)
+            return
+        }
+        guard !renderedHighlightKeys.isDisjoint(with: keys) else { return }
+        applyFinishedHighlights(keys)
     }
 
     /// Colours the code blocks whose highlighting just finished, and nothing
@@ -60,31 +92,57 @@ extension MarkdownTextView {
         }
     }
 
-    func setupCombine() {
-        resetCombine()
-        if let throttleInterval {
-            contentSubject
-                .dropFirst()
-                .throttle(for: .seconds(throttleInterval), scheduler: DispatchQueue.main, latest: true)
-                .sink { [weak self] content in self?.deliverStreamedContent(content) }
-                .store(in: &cancellables)
-        } else {
-            contentSubject
-                .dropFirst()
-                .sink { [weak self] content in self?.deliverStreamedContent(content) }
-                .store(in: &cancellables)
+    func enqueueStreamedContent(_ content: MarkdownContent) {
+        guard let interval = throttleInterval, interval > 0 else {
+            cancelPendingStreamedContent()
+            deliverStreamedContent(content)
+            return
         }
+        let now = CACurrentMediaTime()
+        if throttleWorkItem == nil, now >= throttleWindowEnd {
+            throttleWindowEnd = now + interval
+            deliverStreamedContent(content)
+            return
+        }
+        pendingStreamedContent = content
+        guard throttleWorkItem == nil else { return }
+        let delay = max(0, throttleWindowEnd - now)
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.flushPendingStreamedContent()
+            }
+        }
+        throttleWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func flushPendingStreamedContent() {
+        throttleWorkItem = nil
+        guard let pending = pendingStreamedContent else { return }
+        pendingStreamedContent = nil
+        if let interval = throttleInterval, interval > 0 {
+            throttleWindowEnd = CACurrentMediaTime() + interval
+        }
+        deliverStreamedContent(pending)
+    }
+
+    func cancelPendingStreamedContent() {
+        if let work = throttleWorkItem {
+            work.cancel()
+            throttleWorkItem = nil
+        }
+        pendingStreamedContent = nil
+        throttleWindowEnd = 0
     }
 
     /// Rebuilds the throttle for a new interval.
     ///
-    /// The old throttle may be holding content it has not delivered yet, and
-    /// the new subscription drops the subject's current value, so that
-    /// content is shown now rather than lost.
+    /// The old throttle may be holding content it has not delivered yet, so
+    /// that content is shown now rather than lost.
     func resubscribeKeepingPendingContent() {
-        setupCombine()
-        let pending = contentSubject.value
-        guard pending !== content else { return }
+        let pending = pendingStreamedContent
+        cancelPendingStreamedContent()
+        guard let pending, pending !== content else { return }
         use(pending)
     }
 
@@ -121,6 +179,18 @@ extension MarkdownTextView {
         if resizes {
             invalidateIntrinsicContentSize()
         }
+
+        // Only force a synchronous layout pass when the view already has valid
+        // geometry, the caller has not deferred layout, and interactive context
+        // views (`CodeView` / `TableView`) need synchronous placement. Pure
+        // prose, list, and blockquote updates rely on the already-scheduled
+        // layout/display cycle, avoiding wasted CoreText typesetting at stale
+        // bounds on recycled views.
+        guard !defersLayoutDuringContentUpdate,
+              bounds.width > 0,
+              bounds.height > 0,
+              !contextViews.isEmpty
+        else { return }
 
         #if canImport(UIKit)
             layoutIfNeeded()

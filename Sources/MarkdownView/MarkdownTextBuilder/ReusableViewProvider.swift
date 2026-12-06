@@ -34,6 +34,10 @@ private class ObjectPool<T: Equatable & Hashable> {
     /// Takes `object` out of the pool, so nothing else can acquire it.
     /// Returns whether it was there to take.
     func withdraw(_ object: T) -> Bool {
+        if objects.first == object {
+            objects.removeFirst()
+            return true
+        }
         guard let index = objects.firstIndex(where: { $0 == object }) else { return false }
         objects.remove(at: index)
         return true

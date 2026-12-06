@@ -20,6 +20,7 @@ extension MarkdownTextView {
     /// beneath them, and only as wide as that character. A view whose character
     /// is selected is covered in the selection colour instead.
     func syncContextViewSelection() {
+        guard !contextViews.isEmpty else { return }
         let selection = textLabelView.selectionRange.flatMap { $0.length > 0 ? $0 : nil }
         let color = theme.colors.selectionBackground ?? Self.fallbackSelectionTint
         for view in contextViews {

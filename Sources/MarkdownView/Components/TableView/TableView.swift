@@ -603,7 +603,9 @@ final class TableView: PlatformView {
         for rowIndex in lhs.indices {
             guard lhs[rowIndex].count == rhs[rowIndex].count else { return false }
             for columnIndex in lhs[rowIndex].indices {
-                guard lhs[rowIndex][columnIndex].isEqual(to: rhs[rowIndex][columnIndex]) else {
+                let left = lhs[rowIndex][columnIndex]
+                let right = rhs[rowIndex][columnIndex]
+                guard left === right || left.isEqual(to: right) else {
                     return false
                 }
             }

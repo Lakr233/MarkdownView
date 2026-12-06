@@ -3,12 +3,19 @@
 //  Copyright (c) 2025 ktiays. All rights reserved.
 //
 
-import Combine
 import CoreText
 import Litext
 import MarkdownParser
+import QuartzCore
 
 open class MarkdownTextView: PlatformView {
+    private enum DefaultInlineDecorationKey: Hashable {
+        case identity
+    }
+
+    static let defaultInlineDecorationCacheKey = AnyHashable(DefaultInlineDecorationKey.identity)
+    static let emptyAttributedString = NSAttributedString()
+
     open var linkHandler: ((LinkPayload, NSRange, CGPoint) -> Void)? {
         didSet { syncContextViewHandlers() }
     }
@@ -49,8 +56,38 @@ open class MarkdownTextView: PlatformView {
     /// Scroll view used for auto-scrolling while the user drags a text selection.
     open weak var trackedScrollView: PlatformScrollView?
 
+    /// When `true`, content updates (`setContentImmediately`, `setContent`,
+    /// `theme`, `reset`) invalidate layout without forcing a synchronous
+    /// `layoutIfNeeded()` / `layoutSubtreeIfNeeded()` pass.
+    ///
+    /// Enable this on recycled list/table cells (whose host assigns the new
+    /// frame immediately after configuring the row) and off-screen sizing views
+    /// (which only call `boundingSize(for:)`) so CoreText does not typeset the
+    /// new document against the previous message's stale bounds.
+    open var defersLayoutDuringContentUpdate: Bool = false
+
+    /// Hashable key describing external state read by an overridden
+    /// ``decorate(inlineText:theme:)`` implementation.
+    ///
+    /// Plain ``MarkdownTextView`` and ``MarkdownStreamView`` instances leave
+    /// body text unchanged and automatically reuse rendered documents cached on
+    /// ``MarkdownContent``. Subclasses overriding ``decorate(inlineText:theme:)``
+    /// return `nil` by default to keep decoration state private to each view;
+    /// override this property with a hashable snapshot of the decorator's inputs
+    /// to opt into cross-view document caching safely.
+    ///
+    /// Only return a non-`nil` key when ``decorate(inlineText:theme:)`` emits
+    /// view-independent attributes (such as colors, fonts, links, or view-less
+    /// drawing attachments) rather than view-backed attachments owned by one
+    /// text view.
+    open var inlineDecorationCacheKey: AnyHashable? {
+        nil
+    }
+
     var contextViews: [PlatformView] = []
     var blockquoteBars: [BlockquoteBarView] = []
+    /// Whether the currently applied document contains any blockquote block.
+    var documentHasBlockquotes = false
     /// Where each placed code or table view's attachment sits in the text,
     /// so a selection can tell which of them it covers.
     var contextViewLocations: [ObjectIdentifier: Int] = [:]
@@ -60,8 +97,10 @@ open class MarkdownTextView: PlatformView {
     /// built again. Held per view because a fragment's drawing callbacks
     /// read from the view they were built for.
     var blockFragmentCache: BlockFragmentCache = .init()
-    var cancellables = Set<AnyCancellable>()
-    let contentSubject = CurrentValueSubject<MarkdownContent, Never>(.init())
+    nonisolated(unsafe) var highlightObserver: NSObjectProtocol?
+    var pendingStreamedContent: MarkdownContent?
+    var throttleWorkItem: DispatchWorkItem?
+    var throttleWindowEnd: CFTimeInterval = 0
     open var throttleInterval: TimeInterval? = 1 / 20 { // x fps
         didSet { resubscribeKeepingPendingContent() }
     }
@@ -96,12 +135,17 @@ open class MarkdownTextView: PlatformView {
         // decides how much text CoreText lays out, and a frame that trails
         // the view by one pass drops the tail of the document.
         addSubview(textLabelView)
-        setupCombine()
     }
 
     @available(*, unavailable)
     public required init?(coder _: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        if let observer = highlightObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     #if canImport(UIKit)
@@ -117,7 +161,9 @@ open class MarkdownTextView: PlatformView {
             // hidden until the frame next changes.
             textLabelView.setNeedsLayout()
             textLabelView.layoutIfNeeded()
-            syncContextViewLayout()
+            if !contextViews.isEmpty || documentHasBlockquotes || !blockquoteBars.isEmpty {
+                syncContextViewLayout()
+            }
         }
     #elseif canImport(AppKit)
         override open nonisolated var isFlipped: Bool {
@@ -134,7 +180,9 @@ open class MarkdownTextView: PlatformView {
             textLabelView.frame = bounds
             textLabelView.preferredMaxLayoutWidth = bounds.width
             textLabelView.layoutSubtreeIfNeeded()
-            syncContextViewLayout()
+            if !contextViews.isEmpty || documentHasBlockquotes || !blockquoteBars.isEmpty {
+                syncContextViewLayout()
+            }
         }
     #endif
 
@@ -180,6 +228,7 @@ open class MarkdownTextView: PlatformView {
     open func invalidateInlineDecoration() {
         assert(Thread.isMainThread)
         blockFragmentCache = .init()
+        content.invalidateRenderCache()
         for case let tableView as TableView in contextViews {
             tableView.forgetRenderedSource()
         }
@@ -189,10 +238,8 @@ open class MarkdownTextView: PlatformView {
     /// Replaces the displayed content immediately, bypassing the update throttle.
     open func setContentImmediately(_ content: MarkdownContent) {
         assert(Thread.isMainThread)
-        resetCombine()
-        contentSubject.send(content)
+        cancelPendingStreamedContent()
         use(content)
-        setupCombine()
     }
 
     /// Replaces the displayed content and the theme in one build.
@@ -219,7 +266,8 @@ open class MarkdownTextView: PlatformView {
     /// Replaces the displayed content, coalesced by ``throttleInterval``.
     /// Safe to call at high frequency (e.g. while streaming).
     open func setContent(_ content: MarkdownContent) {
-        contentSubject.send(content)
+        assert(Thread.isMainThread)
+        enqueueStreamedContent(content)
     }
 
     /// Shows content that came through ``setContent(_:)`` once the throttle
@@ -249,10 +297,8 @@ open class MarkdownTextView: PlatformView {
 
     open func reset() {
         assert(Thread.isMainThread)
-        resetCombine()
-        contentSubject.send(.init())
+        cancelPendingStreamedContent()
         use(.init())
-        setupCombine()
     }
 
     /// Shows a rebuilt document. The default assigns it to ``textLabelView``.

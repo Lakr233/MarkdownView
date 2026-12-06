@@ -207,7 +207,6 @@ final class LineNumberView: PlatformView {
     }
 
     func updateForContent(_ content: String) {
-        let lines = content.components(separatedBy: .newlines)
-        lineCount = max(lines.count, 1)
+        lineCount = CodeViewConfiguration.lineCount(in: content)
     }
 }

@@ -23,12 +23,29 @@ extension [MarkdownInlineNode] {
         context: MarkdownContent,
         decoration: TextBuilder.InlineTextDecoration? = nil,
     ) -> NSMutableAttributedString {
+        var needsFixAttributes = false
+        return render(
+            theme: theme,
+            context: context,
+            decoration: decoration,
+            needsFixAttributes: &needsFixAttributes,
+        )
+    }
+
+    @MainActor
+    func render(
+        theme: MarkdownTheme,
+        context: MarkdownContent,
+        decoration: TextBuilder.InlineTextDecoration? = nil,
+        needsFixAttributes: inout Bool,
+    ) -> NSMutableAttributedString {
         let result = NSMutableAttributedString()
         for node in self {
             result.append(node.render(
                 theme: theme,
                 context: context,
                 decoration: decoration,
+                needsFixAttributes: &needsFixAttributes,
             ))
         }
         return result
@@ -42,6 +59,22 @@ extension MarkdownInlineNode {
         context: MarkdownContent,
         decoration: TextBuilder.InlineTextDecoration? = nil,
     ) -> NSAttributedString {
+        var needsFixAttributes = false
+        return render(
+            theme: theme,
+            context: context,
+            decoration: decoration,
+            needsFixAttributes: &needsFixAttributes,
+        )
+    }
+
+    @MainActor
+    func render(
+        theme: MarkdownTheme,
+        context: MarkdownContent,
+        decoration: TextBuilder.InlineTextDecoration? = nil,
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         assert(Thread.isMainThread)
         switch self {
         case let .text(string):
@@ -50,20 +83,32 @@ extension MarkdownInlineNode {
             // one text view it was built for rather than to every view that
             // draws the same words.
             let rendered = context.cachedBodyText(string, theme: theme)
-            return decoration?(rendered) ?? rendered
+            if let decoration {
+                let decorated = decoration(rendered)
+                if decorated !== rendered {
+                    needsFixAttributes = true
+                }
+                return decorated
+            }
+            return rendered
         case .softBreak:
             return context.cachedBodyText(" ", theme: theme)
         case .lineBreak:
             return context.cachedBodyText("\n", theme: theme)
         case let .html(string) where InlineCode.isLineBreak(string):
-            return NSMutableAttributedString(string: "\n", attributes: [.font: theme.fonts.body])
+            return RenderCaches.newline(font: theme.fonts.body)
         case let .code(string), let .html(string):
-            return NSMutableAttributedString(attributedString: InlineCode.attributedString(string, theme: theme))
+            return InlineCode.attributedString(string, theme: theme)
         case let .emphasis(children):
             let ans = NSMutableAttributedString()
-            children
-                .map { $0.render(theme: theme, context: context, decoration: decoration) }
-                .forEach { ans.append($0) }
+            for child in children {
+                ans.append(child.render(
+                    theme: theme,
+                    context: context,
+                    decoration: decoration,
+                    needsFixAttributes: &needsFixAttributes,
+                ))
+            }
             ans.addAttributes(
                 [
                     .underlineStyle: NSUnderlineStyle.thick.rawValue,
@@ -74,43 +119,50 @@ extension MarkdownInlineNode {
             return ans
         case let .strong(children):
             let ans = NSMutableAttributedString()
-            children
-                .map { $0.render(theme: theme, context: context, decoration: decoration) }
-                .forEach { ans.append($0) }
+            for child in children {
+                ans.append(child.render(
+                    theme: theme,
+                    context: context,
+                    decoration: decoration,
+                    needsFixAttributes: &needsFixAttributes,
+                ))
+            }
+            let bodyFont = theme.fonts.body
+            let boldBodyFont = theme.fonts.bold
             ans.enumerateAttribute(.font, in: NSRange(location: 0, length: ans.length)) { value, range, _ in
-                #if canImport(UIKit)
-                    guard let font = value as? UIFont, font != theme.fonts.body else {
-                        ans.addAttribute(.font, value: theme.fonts.bold, range: range)
-                        return
-                    }
-                    let traits = font.fontDescriptor.symbolicTraits.union(.traitBold)
-                    let boldFont = font.fontDescriptor.withSymbolicTraits(traits)
-                        .map { UIFont(descriptor: $0, size: 0) } ?? font
-                    ans.addAttribute(.font, value: boldFont, range: range)
-                #elseif canImport(AppKit)
-                    guard let font = value as? NSFont, font != theme.fonts.body else {
-                        ans.addAttribute(.font, value: theme.fonts.bold, range: range)
-                        return
-                    }
-                    ans.addAttribute(.font, value: font.bold, range: range)
-                #endif
+                guard let font = value as? PlatformFont, font != bodyFont else {
+                    ans.addAttribute(.font, value: boldBodyFont, range: range)
+                    return
+                }
+                ans.addAttribute(.font, value: RenderCaches.boldFont(for: font), range: range)
             }
             return ans
         case let .strikethrough(children):
             let ans = NSMutableAttributedString()
-            children
-                .map { $0.render(theme: theme, context: context, decoration: decoration) }
-                .forEach { ans.append($0) }
-            ans.addAttributes(
-                [.strikethroughStyle: NSUnderlineStyle.thick.rawValue],
+            for child in children {
+                ans.append(child.render(
+                    theme: theme,
+                    context: context,
+                    decoration: decoration,
+                    needsFixAttributes: &needsFixAttributes,
+                ))
+            }
+            ans.addAttribute(
+                .strikethroughStyle,
+                value: NSUnderlineStyle.thick.rawValue,
                 range: NSRange(location: 0, length: ans.length),
             )
             return ans
         case let .link(destination, children):
             let ans = NSMutableAttributedString()
-            children
-                .map { $0.render(theme: theme, context: context, decoration: decoration) }
-                .forEach { ans.append($0) }
+            for child in children {
+                ans.append(child.render(
+                    theme: theme,
+                    context: context,
+                    decoration: decoration,
+                    needsFixAttributes: &needsFixAttributes,
+                ))
+            }
             ans.addAttributes(
                 [
                     .link: destination,
@@ -120,6 +172,9 @@ extension MarkdownInlineNode {
             )
             return ans
         case let .image(source, _): // children => alternative text can be ignored?
+            if !source.utf8.allSatisfy({ $0 < 0x80 }) {
+                needsFixAttributes = true
+            }
             return NSAttributedString(
                 string: source,
                 attributes: [
@@ -129,6 +184,7 @@ extension MarkdownInlineNode {
                 ],
             )
         case let .math(content, replacementIdentifier):
+            needsFixAttributes = true
             // Get LaTeX content from rendered context or fallback to raw content
             let latexContent = context.rendered[replacementIdentifier]?.text ?? content
 

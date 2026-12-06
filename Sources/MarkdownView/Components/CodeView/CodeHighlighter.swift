@@ -144,28 +144,34 @@ private final class HighlightWorker: Sendable {
     }
 }
 
+private nonisolated(unsafe) let sharedCodeParagraphStyle: NSParagraphStyle = {
+    let style = NSMutableParagraphStyle()
+    style.lineSpacing = CodeViewConfiguration.codeLineSpacing
+    return style.copy() as! NSParagraphStyle
+}()
+
 public extension CodeHighlighter.HighlightMap {
     func apply(to content: String, with theme: MarkdownTheme) -> NSMutableAttributedString {
-        let paragraphStyle = NSMutableParagraphStyle()
-        paragraphStyle.lineSpacing = CodeViewConfiguration.codeLineSpacing
-
         let plainTextColor = theme.colors.code
         let attributedContent: NSMutableAttributedString = .init(
             string: content,
             attributes: [
                 .font: theme.fonts.code,
-                .paragraphStyle: paragraphStyle,
+                .paragraphStyle: sharedCodeParagraphStyle,
                 .foregroundColor: plainTextColor,
             ],
         )
 
+        guard !isEmpty else { return attributedContent }
         let length = attributedContent.length
+        attributedContent.beginEditing()
         for (range, token) in self {
             guard range.location >= 0, range.upperBound <= length else { continue }
             let color = theme.syntax.color(for: token)
             guard color != plainTextColor else { continue }
-            attributedContent.addAttributes([.foregroundColor: color], range: range)
+            attributedContent.addAttribute(.foregroundColor, value: color, range: range)
         }
+        attributedContent.endEditing()
         return attributedContent
     }
 }

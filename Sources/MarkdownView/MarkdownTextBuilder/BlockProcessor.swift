@@ -40,14 +40,25 @@ final class BlockProcessor {
         self.inlineTextDecoration = inlineTextDecoration
     }
 
-    func processHeading(level _: Int, contents: [MarkdownInlineNode]) -> NSAttributedString {
+    func processHeading(
+        level _: Int,
+        contents: [MarkdownInlineNode],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         let font: PlatformFont = theme.fonts.title
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: theme.spacings.paragraph,
+            paragraphSpacingBefore: theme.spacings.headingBefore,
+            lineSpacing: 4,
+        )
 
-        return buildWithParagraphSync { paragraph in
-            paragraph.paragraphSpacing = theme.spacings.paragraph
-            paragraph.paragraphSpacingBefore = theme.spacings.headingBefore
-        } content: {
-            let string = contents.render(theme: theme, context: context, decoration: inlineTextDecoration)
+        return buildWithParagraphSync(paragraphStyle: paragraphStyle) {
+            let string = contents.render(
+                theme: theme,
+                context: context,
+                decoration: inlineTextDecoration,
+                needsFixAttributes: &needsFixAttributes,
+            )
             let fullRange = NSRange(location: 0, length: string.length)
             string.enumerateAttribute(.font, in: fullRange, options: []) { value, range, _ in
                 // Inline code keeps its monospaced face inside a heading.
@@ -61,12 +72,21 @@ final class BlockProcessor {
         }
     }
 
-    func processParagraph(contents: [MarkdownInlineNode]) -> NSAttributedString {
-        buildWithParagraphSync { paragraph in
-            paragraph.paragraphSpacing = theme.spacings.paragraph
-            paragraph.lineSpacing = 4
-        } content: {
-            let rendered = contents.render(theme: theme, context: context, decoration: inlineTextDecoration)
+    func processParagraph(
+        contents: [MarkdownInlineNode],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: theme.spacings.paragraph,
+            lineSpacing: 4,
+        )
+        return buildWithParagraphSync(paragraphStyle: paragraphStyle) {
+            let rendered = contents.render(
+                theme: theme,
+                context: context,
+                decoration: inlineTextDecoration,
+                needsFixAttributes: &needsFixAttributes,
+            )
             if rendered.length == 0 {
                 return NSMutableAttributedString(string: " ", attributes: [.font: theme.fonts.body])
             }
@@ -74,8 +94,12 @@ final class BlockProcessor {
         }
     }
 
-    func processThematicBreak() -> NSAttributedString {
-        buildWithParagraphSync {
+    func processThematicBreak(needsFixAttributes _: inout Bool) -> NSAttributedString {
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: theme.spacings.paragraph,
+            lineSpacing: 4,
+        )
+        return buildWithParagraphSync(paragraphStyle: paragraphStyle) {
             let drawingCallback = self.thematicBreakDrawing
             return .init(string: TextLabel.Attachment.replacementText, attributes: [
                 .font: theme.fonts.body,
@@ -96,6 +120,7 @@ final class BlockProcessor {
         content: String,
         highlightMap: CodeHighlighter.HighlightMap?,
         highlightKey: Int,
+        needsFixAttributes _: inout Bool,
     ) -> (NSAttributedString, CodeView) {
         let content = content.deletingSuffix(of: .whitespacesAndNewlines)
         let codeView = viewProvider.acquireCodeView()
@@ -104,12 +129,15 @@ final class BlockProcessor {
         codeView.highlightKey = highlightKey
         codeView.setContent(content, highlightMap: highlightMap, highlightKey: highlightKey)
         let appearance = ContextViewAttachment.Appearance.of(codeView)
-        let text = buildWithParagraphSync { paragraph in
-            // Reserve exactly what the view will occupy. Estimating the height from
-            // the source text instead lets the two numbers drift apart, and the view
-            // then paints over whatever follows it.
-            paragraph.minimumLineHeight = appearance.size.height
-        } content: {
+        // Reserve exactly what the view will occupy. Estimating the height from
+        // the source text instead lets the two numbers drift apart, and the view
+        // then paints over whatever follows it.
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: theme.spacings.paragraph,
+            lineSpacing: 4,
+            minimumLineHeight: appearance.size.height,
+        )
+        let text = buildWithParagraphSync(paragraphStyle: paragraphStyle) {
             .init(string: TextLabel.Attachment.replacementText, attributes: [
                 .font: theme.fonts.body,
                 .litextAttachment: ContextViewAttachment(
@@ -122,29 +150,38 @@ final class BlockProcessor {
         return (text, codeView)
     }
 
-    func processBlockquote(_ children: [MarkdownBlockNode]) -> NSAttributedString {
+    func processBlockquote(
+        _ children: [MarkdownBlockNode],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         guard !children.isEmpty else { return NSAttributedString() }
 
         let result = NSMutableAttributedString()
 
-        let baseParagraphStyle = NSMutableParagraphStyle()
-        baseParagraphStyle.firstLineHeadIndent = 16
-        baseParagraphStyle.headIndent = 16
         // No tail indent: a negative one hides from line origins and widths, so
         // the text layout gives up measuring from the laid-out frame and
         // typesets every document holding a quote twice per update.
-        baseParagraphStyle.paragraphSpacing = 8
-        baseParagraphStyle.lineSpacing = 4
+        let baseParagraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: 8,
+            lineSpacing: 4,
+            firstLineHeadIndent: 16,
+            headIndent: 16,
+        )
 
         for child in children {
             guard case let .paragraph(content) = child else {
                 assertionFailure("Blockquote should only contain paragraphs after flattening")
                 continue
             }
-            let paragraphContent = content.render(theme: theme, context: context, decoration: inlineTextDecoration)
+            let paragraphContent = content.render(
+                theme: theme,
+                context: context,
+                decoration: inlineTextDecoration,
+                needsFixAttributes: &needsFixAttributes,
+            )
             result.append(paragraphContent)
             if !result.string.hasSuffix("\n") {
-                result.append(NSAttributedString(string: "\n", attributes: [.font: theme.fonts.body]))
+                result.append(RenderCaches.newline(font: theme.fonts.body))
             }
         }
 
@@ -152,7 +189,6 @@ final class BlockProcessor {
             result.deleteCharacters(in: NSRange(location: result.length - 1, length: 1))
         }
         guard result.length > 0 else { return result }
-//        result.append(.init(string: "\n"))
 
         // The quoting bar is positioned from these runs after layout rather than
         // stroked while drawing: a line drawing action only runs for the lines a
@@ -176,6 +212,7 @@ final class BlockProcessor {
     func processTable(
         columnAlignments: [RawTableColumnAlignment],
         rows: [RawTableRow],
+        needsFixAttributes _: inout Bool,
     ) -> (NSAttributedString, TableView) {
         let tableView = viewProvider.acquireTableView()
         let representedText: NSAttributedString
@@ -208,9 +245,12 @@ final class BlockProcessor {
         }
 
         let appearance = ContextViewAttachment.Appearance.of(tableView)
-        let text = buildWithParagraphSync { paragraph in
-            paragraph.minimumLineHeight = appearance.size.height
-        } content: {
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: theme.spacings.paragraph,
+            lineSpacing: 4,
+            minimumLineHeight: appearance.size.height,
+        )
+        let text = buildWithParagraphSync(paragraphStyle: paragraphStyle) {
             .init(string: TextLabel.Attachment.replacementText, attributes: [
                 .font: theme.fonts.body,
                 .litextAttachment: ContextViewAttachment(
@@ -228,23 +268,19 @@ final class BlockProcessor {
 
 extension BlockProcessor {
     private func buildWithParagraphSync(
+        paragraphStyle: NSParagraphStyle,
         withNewLine: Bool = true,
-        modifier: (inout NSMutableParagraphStyle) -> Void = { _ in },
         content: () -> NSMutableAttributedString,
     ) -> NSMutableAttributedString {
-        var paragraphStyle: NSMutableParagraphStyle = .init()
-        paragraphStyle.paragraphSpacing = theme.spacings.paragraph
-        paragraphStyle.lineSpacing = 4
-        modifier(&paragraphStyle)
-
         let string = content()
-        string.addAttributes(
-            [.paragraphStyle: paragraphStyle],
-            range: .init(location: 0, length: string.length),
-        )
         if withNewLine, !string.string.hasSuffix("\n") {
-            string.append(.init(string: "\n"))
+            string.append(RenderCaches.newline(font: theme.fonts.body))
         }
+        string.addAttribute(
+            .paragraphStyle,
+            value: paragraphStyle,
+            range: NSRange(location: 0, length: string.length),
+        )
         return string
     }
 }

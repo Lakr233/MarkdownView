@@ -43,60 +43,93 @@ final class ListProcessor {
         self.inlineTextDecoration = inlineTextDecoration
     }
 
-    func processBulletedList(items: [RawListItem]) -> NSAttributedString {
+    func processBulletedList(
+        items: [RawListItem],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         let items = flatList(.bulleted(items), currentDepth: 0)
-        return renderListItems(items)
+        return renderListItems(items, needsFixAttributes: &needsFixAttributes)
     }
 
-    func processNumberedList(startAt index: Int, items: [RawListItem]) -> NSAttributedString {
+    func processNumberedList(
+        startAt index: Int,
+        items: [RawListItem],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         let items = flatList(.numbered(index, items), currentDepth: 0)
-        return renderListItems(items)
+        return renderListItems(items, needsFixAttributes: &needsFixAttributes)
     }
 
-    func processTaskList(items: [RawTaskListItem]) -> NSAttributedString {
+    func processTaskList(
+        items: [RawTaskListItem],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         let items = flatList(.task(items), currentDepth: 0)
-        return renderListItems(items)
+        return renderListItems(items, needsFixAttributes: &needsFixAttributes)
     }
 
-    private func renderListItem(_ item: ListItem, reduceLineSpacing: Bool = false) -> NSAttributedString {
-        let paragraphStyle: NSMutableParagraphStyle = .init()
-        paragraphStyle.paragraphSpacing = reduceLineSpacing ? theme.spacings.list : theme.spacings.paragraph
-        paragraphStyle.lineSpacing = 4
+    private func renderListItem(
+        _ item: ListItem,
+        reduceLineSpacing: Bool = false,
+        into result: NSMutableAttributedString,
+        needsFixAttributes: inout Bool,
+    ) {
         let indent = CGFloat(item.depth + 1) * ListMarkerLayout.indent
-        paragraphStyle.firstLineHeadIndent = indent
-        paragraphStyle.headIndent = indent
+        let paragraphStyle = RenderCaches.paragraphStyle(
+            paragraphSpacing: reduceLineSpacing ? theme.spacings.list : theme.spacings.paragraph,
+            lineSpacing: 4,
+            firstLineHeadIndent: indent,
+            headIndent: indent,
+        )
 
+        let itemStart = result.length
+        if item.showsMarker {
+            result.append(cachedMarker(for: item))
+        }
+        for node in item.paragraph {
+            result.append(node.render(
+                theme: theme,
+                context: context,
+                decoration: inlineTextDecoration,
+                needsFixAttributes: &needsFixAttributes,
+            ))
+        }
+        result.append(RenderCaches.newline(font: theme.fonts.body))
+        result.addAttribute(
+            .paragraphStyle,
+            value: paragraphStyle,
+            range: NSRange(location: itemStart, length: result.length - itemStart),
+        )
+    }
+
+    private func cachedMarker(for item: ListItem) -> NSAttributedString {
         let bulletDrawing = bulletDrawing!
         let numberedDrawing = numberedDrawing!
         let checkboxDrawing = checkboxDrawing!
-        let string = NSMutableAttributedString()
-        let theme = theme
-        if item.showsMarker {
-            string.append(.init(string: TextLabel.Attachment.replacementText, attributes: [
-                .font: theme.fonts.body,
-                // A marker is drawn rather than typeset, so the only thing copying it
-                // would pick up is the replacement character itself — which pastes as
-                // an `[obj]` box. The attachment hands the pasteboard the markdown the
-                // drawing stands for instead.
-                .litextAttachment: TextLabel.Attachment.hold(
-                    attrString: .init(string: Self.markerText(for: item)),
-                ),
-                .litextLineDrawingAction: markerDrawing(
-                    for: item,
-                    bullet: bulletDrawing,
-                    numbered: numberedDrawing,
-                    checkbox: checkboxDrawing,
-                ),
-            ]))
+        let mark: MarkLineDrawingAction.Mark = if item.ordered {
+            .numbered(item.index)
+        } else if item.isTask {
+            .checkbox(isDone: item.isDone)
+        } else {
+            .bullet(depth: item.depth)
         }
-        string.append(item.paragraph.render(theme: theme, context: context, decoration: inlineTextDecoration))
-
-        string.addAttributes(
-            [.paragraphStyle: paragraphStyle],
-            range: .init(location: 0, length: string.length),
-        )
-        string.append(.init(string: "\n"))
-        return string
+        return RenderCaches.listMarker(
+            mark: mark,
+            depth: item.depth,
+            markerText: Self.markerText(for: item),
+            theme: theme,
+        ) { context, line, lineOrigin in
+            switch mark {
+            case let .numbered(index):
+                numberedDrawing(context, line, lineOrigin, index)
+            case let .checkbox(isDone):
+                checkboxDrawing(context, line, lineOrigin, isDone)
+            case let .bullet(depth):
+                bulletDrawing(context, line, lineOrigin, depth)
+            case .thematicBreak:
+                assertionFailure()
+            }
+        }
     }
 
     /// The markdown a drawn list marker stands for, used when the item is copied.
@@ -105,7 +138,7 @@ final class ListProcessor {
     /// the way it looks. An ordered marker is wider than that indent, so a numbered
     /// list nested inside another numbered list pastes back as a flat one.
     private static func markerText(for item: ListItem) -> String {
-        let indent = String(repeating: "  ", count: item.depth)
+        let indent = item.depth == 0 ? "" : String(repeating: "  ", count: item.depth)
         if item.isTask {
             return indent + (item.isDone ? "- [x] " : "- [ ] ")
         }
@@ -115,12 +148,21 @@ final class ListProcessor {
         return indent + "- "
     }
 
-    private func renderListItems(_ items: [ListItem]) -> NSAttributedString {
+    private func renderListItems(
+        _ items: [ListItem],
+        needsFixAttributes: inout Bool,
+    ) -> NSAttributedString {
         let result = NSMutableAttributedString()
+        result.beginEditing()
         for (index, item) in items.enumerated() {
-            let rendered = renderListItem(item, reduceLineSpacing: index != items.count - 1)
-            result.append(rendered)
+            renderListItem(
+                item,
+                reduceLineSpacing: index != items.count - 1,
+                into: result,
+                needsFixAttributes: &needsFixAttributes,
+            )
         }
+        result.endEditing()
         return result
     }
 }
@@ -128,32 +170,6 @@ final class ListProcessor {
 // MARK: - List Processing Types and Logic
 
 extension ListProcessor {
-    private func markerDrawing(
-        for item: ListItem,
-        bullet: @escaping TextBuilder.BulletDrawingCallback,
-        numbered: @escaping TextBuilder.NumberedDrawingCallback,
-        checkbox: @escaping TextBuilder.CheckboxDrawingCallback,
-    ) -> MarkLineDrawingAction {
-        let mark: MarkLineDrawingAction.Mark = if item.ordered {
-            .numbered(item.index)
-        } else if item.isTask {
-            .checkbox(isDone: item.isDone)
-        } else {
-            .bullet(depth: item.depth)
-        }
-        return MarkLineDrawingAction(mark: mark, theme: theme, owner: drawingOwner) { context, line, lineOrigin in
-            switch mark {
-            case let .numbered(index):
-                numbered(context, line, lineOrigin, index)
-            case let .checkbox(isDone):
-                checkbox(context, line, lineOrigin, isDone)
-            case let .bullet(depth):
-                bullet(context, line, lineOrigin, depth)
-            case .thematicBreak:
-                assertionFailure()
-            }
-        }
-    }
 
     private enum List {
         case bulleted([RawListItem])

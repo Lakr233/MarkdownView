@@ -39,6 +39,39 @@ public final class MarkdownContent: @unchecked Sendable {
     @MainActor private static let inlineRenderCache =
         LRUCache<InlineRenderCacheKey, NSAttributedString>(countLimit: 4096)
 
+    /// Per-content cache of rendered pure documents and pure block fragments,
+    /// keyed by `(theme, decorationKey)`.
+    ///
+    /// Stored directly on `MarkdownContent` so its lifetime matches the content
+    /// instance (avoiding global cache leaks or stale `ObjectIdentifier` reuse)
+    /// and lookups take O(1) without hashing the block AST.
+    @MainActor
+    struct CachedDocumentRender {
+        let theme: MarkdownTheme
+        let decorationKey: AnyHashable
+        let document: NSAttributedString
+        let fragmentCache: BlockFragmentCache
+        let hasBlockquotes: Bool
+    }
+
+    @MainActor
+    private struct CachedPureBlockTable {
+        let theme: MarkdownTheme
+        let decorationKey: AnyHashable
+        var fragments: [NSAttributedString?]
+    }
+
+    /// Main-actor-only box holding render caches so `MarkdownContent`'s
+    /// nonisolated `init(blocks:rendered:highlightMaps:locale:)` pays zero
+    /// allocation or actor-isolation cost off the main thread.
+    private final class RenderCacheStorage {
+        var documents: [CachedDocumentRender] = []
+        var pureBlocks: [CachedPureBlockTable] = []
+    }
+
+    private static let perContentCacheLimit = 4
+    private var renderCacheStorage: RenderCacheStorage?
+
     public let blocks: [MarkdownBlockNode]
     public let rendered: RenderedTextContent.Map
     public let highlightMaps: [Int: CodeHighlighter.HighlightMap]
@@ -127,6 +160,93 @@ public final class MarkdownContent: @unchecked Sendable {
         Self.inlineRenderCache.setValue(cached, forKey: key)
         return cached
     }
+
+    @MainActor
+    func cachedDocumentRender(
+        theme: MarkdownTheme,
+        decorationKey: AnyHashable,
+    ) -> CachedDocumentRender? {
+        guard let documents = renderCacheStorage?.documents else { return nil }
+        return documents.first { $0.theme == theme && $0.decorationKey == decorationKey }
+    }
+
+    @MainActor
+    func storeDocumentRender(_ entry: CachedDocumentRender) {
+        let storage = renderCacheStorage ?? {
+            let created = RenderCacheStorage()
+            renderCacheStorage = created
+            return created
+        }()
+        if let existing = storage.documents.firstIndex(where: {
+            $0.theme == entry.theme && $0.decorationKey == entry.decorationKey
+        }) {
+            storage.documents[existing] = entry
+            return
+        }
+        if storage.documents.count >= Self.perContentCacheLimit {
+            storage.documents.removeFirst()
+        }
+        storage.documents.append(entry)
+    }
+
+    @MainActor
+    func cachedPureBlock(
+        at index: Int,
+        theme: MarkdownTheme,
+        decorationKey: AnyHashable,
+    ) -> NSAttributedString? {
+        guard let tables = renderCacheStorage?.pureBlocks,
+              let table = tables.first(where: { $0.theme == theme && $0.decorationKey == decorationKey }),
+              table.fragments.indices.contains(index)
+        else { return nil }
+        return table.fragments[index]
+    }
+
+    @MainActor
+    func storePureBlocks(
+        _ fragments: [NSAttributedString?],
+        theme: MarkdownTheme,
+        decorationKey: AnyHashable,
+    ) {
+        let storage = renderCacheStorage ?? {
+            let created = RenderCacheStorage()
+            renderCacheStorage = created
+            return created
+        }()
+        if let existing = storage.pureBlocks.firstIndex(where: {
+            $0.theme == theme && $0.decorationKey == decorationKey
+        }) {
+            storage.pureBlocks[existing].fragments = fragments
+            return
+        }
+        if storage.pureBlocks.count >= Self.perContentCacheLimit {
+            storage.pureBlocks.removeFirst()
+        }
+        storage.pureBlocks.append(.init(
+            theme: theme,
+            decorationKey: decorationKey,
+            fragments: fragments,
+        ))
+    }
+
+    @MainActor
+    func invalidateRenderCache() {
+        renderCacheStorage = nil
+    }
+
+    /// Pre-renders and caches the attributed document (or pure block fragments
+    /// for documents containing code blocks or tables) for `theme`, so the
+    /// subsequent `MarkdownTextView.setContentImmediately(_:theme:)` call
+    /// avoids rebuilding text blocks on the scroll-hot frame.
+    @MainActor
+    public func prewarm(theme: MarkdownTheme = .default) {
+        guard !blocks.isEmpty else { return }
+        let key = MarkdownTextView.defaultInlineDecorationCacheKey
+        if cachedDocumentRender(theme: theme, decorationKey: key) != nil {
+            return
+        }
+        TextBuilder.prewarm(content: self, theme: theme, decorationKey: key)
+    }
 }
 
 public extension MarkdownTextView {
@@ -158,7 +278,9 @@ public extension MarkdownParser.ParseResult {
     /// Renders math expressions into images keyed by their replacement text.
     @MainActor
     func renderedContent(theme: MarkdownTheme) -> RenderedTextContent.Map {
+        guard !mathContext.isEmpty else { return [:] }
         var renderedContexts: [String: RenderedTextContent] = [:]
+        renderedContexts.reserveCapacity(mathContext.count)
         renderMathContent(theme, &renderedContexts)
         return renderedContexts
     }
@@ -174,26 +296,37 @@ public extension MarkdownParser.ParseResult {
     @MainActor
     fileprivate func renderHighlightMap(_: MarkdownTheme, highlightMaps: inout [Int: CodeHighlighter.HighlightMap]) {
         var pendingRequests: [CodeHighlightRequest] = []
-        var queue: [MarkdownBlockNode] = document
-        var index = 0
-        while index < queue.count {
-            let node = queue[index]
-            index += 1
-            queue.append(contentsOf: node.children)
-            switch node {
-            case let .codeBlock(fenceInfo, content):
-                let key = CodeHighlighter.current.key(for: content, language: fenceInfo)
-                if let map = CodeHighlighter.current.cachedHighlightMap(for: key) {
-                    highlightMaps[key] = map
-                } else {
-                    pendingRequests.append(.init(key: key, content: content, language: fenceInfo))
+        let highlighter = CodeHighlighter.current
+
+        func collect(from nodes: [MarkdownBlockNode]) {
+            for node in nodes {
+                switch node {
+                case let .codeBlock(fenceInfo, content):
+                    let key = highlighter.key(for: content, language: fenceInfo)
+                    if let map = highlighter.cachedHighlightMap(for: key) {
+                        highlightMaps[key] = map
+                    } else {
+                        pendingRequests.append(.init(key: key, content: content, language: fenceInfo))
+                    }
+                case let .blockquote(children):
+                    collect(from: children)
+                case let .bulletedList(_, items), let .numberedList(_, _, items):
+                    for item in items {
+                        collect(from: item.children)
+                    }
+                case let .taskList(_, items):
+                    for item in items {
+                        collect(from: item.children)
+                    }
+                case .paragraph, .heading, .table, .thematicBreak:
+                    break
                 }
-            default:
-                break
             }
         }
+
+        collect(from: document)
         if !pendingRequests.isEmpty {
-            CodeHighlighter.current.scheduleHighlight(requests: pendingRequests)
+            highlighter.scheduleHighlight(requests: pendingRequests)
         }
     }
 
