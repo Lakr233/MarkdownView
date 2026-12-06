@@ -10,10 +10,7 @@ import cmark_gfm_extensions
 import Foundation
 
 public final class MarkdownParser: Sendable {
-    public init() {}
-
-    func withParser<T>(_ block: (UnsafeMutablePointer<cmark_parser>) -> T) -> T {
-        let parser = cmark_parser_new(CMARK_OPT_DEFAULT)!
+    private nonisolated(unsafe) static let defaultExtensions: [UnsafeMutablePointer<cmark_syntax_extension>] = {
         cmark_gfm_core_extensions_ensure_registered()
         let extensionNames = [
             "autolink",
@@ -22,11 +19,23 @@ public final class MarkdownParser: Sendable {
             "tasklist",
             "table",
         ]
+        var extensions: [UnsafeMutablePointer<cmark_syntax_extension>] = []
+        extensions.reserveCapacity(extensionNames.count)
         for extensionName in extensionNames {
             guard let syntaxExtension = cmark_find_syntax_extension(extensionName) else {
                 assertionFailure()
                 continue
             }
+            extensions.append(syntaxExtension)
+        }
+        return extensions
+    }()
+
+    public init() {}
+
+    func withParser<T>(_ block: (UnsafeMutablePointer<cmark_parser>) -> T) -> T {
+        let parser = cmark_parser_new(CMARK_OPT_DEFAULT)!
+        for syntaxExtension in Self.defaultExtensions {
             cmark_parser_attach_syntax_extension(parser, syntaxExtension)
         }
         defer { cmark_parser_free(parser) }
@@ -39,12 +48,25 @@ public final class MarkdownParser: Sendable {
     }
 
     public func parse(_ markdown: String) -> ParseResult {
-        let math = MathContext(preprocessText: markdown)
-        math.process()
-        let markdown = math.indexedContent ?? markdown
+        let triggers = scanMathTriggers(in: markdown)
+        let math: MathContext?
+        let sourceMarkdown: String
+        if triggers.mayContainDelimitedMath {
+            let context = MathContext(preprocessText: markdown)
+            context.process(skipTriggerCheck: true)
+            math = context
+            sourceMarkdown = context.indexedContent ?? markdown
+        } else if triggers.mayContainInlineMath {
+            math = MathContext(preprocessText: markdown)
+            sourceMarkdown = markdown
+        } else {
+            math = nil
+            sourceMarkdown = markdown
+        }
+
         let nodes = withParser { parser in
-            markdown.withCString { str in
-                cmark_parser_feed(parser, str, markdown.utf8.count)
+            sourceMarkdown.withCString { str in
+                cmark_parser_feed(parser, str, sourceMarkdown.utf8.count)
                 return cmark_parser_finish(parser)
             }
         }
@@ -54,8 +76,11 @@ public final class MarkdownParser: Sendable {
             }
         }
         var blocks = dumpBlocks(root: nodes, mathContext: math)
-        blocks = finalizeMathBlocks(blocks, mathContext: math)
-        return .init(document: blocks, mathContext: math.contents)
+        if let math {
+            blocks = finalizeMathBlocks(blocks, mathContext: math)
+            return .init(document: blocks, mathContext: math.contents)
+        }
+        return .init(document: blocks, mathContext: [:])
     }
 
     public struct RootBlockRange: Sendable {

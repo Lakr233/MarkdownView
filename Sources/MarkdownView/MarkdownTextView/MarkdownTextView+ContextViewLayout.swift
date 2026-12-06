@@ -10,34 +10,40 @@ import Litext
 
 extension MarkdownTextView {
     func syncContextViewLayout() {
-        var placed: Set<PlatformView> = []
-        contextViewLocations.removeAll(keepingCapacity: true)
+        if !contextViews.isEmpty {
+            var placed: Set<PlatformView> = []
+            placed.reserveCapacity(contextViews.count)
+            contextViewLocations.removeAll(keepingCapacity: true)
 
-        for run in textLabelView.layoutRuns(matching: .contextView) {
-            if let view = run.attributes[.contextView] as? PlatformView {
-                contextViewLocations[ObjectIdentifier(view)] = run.stringRange.location
-            }
-            if let codeView = run.attributes[.contextView] as? CodeView {
-                syncCodeView(codeView, with: run)
-                placed.insert(codeView)
-                continue
+            for run in textLabelView.layoutRuns(matching: .contextView) {
+                if let view = run.attributes[.contextView] as? PlatformView {
+                    contextViewLocations[ObjectIdentifier(view)] = run.stringRange.location
+                }
+                if let codeView = run.attributes[.contextView] as? CodeView {
+                    syncCodeView(codeView, with: run)
+                    placed.insert(codeView)
+                    continue
+                }
+
+                if let tableView = run.attributes[.contextView] as? TableView {
+                    syncTableView(tableView, with: run)
+                    placed.insert(tableView)
+                }
             }
 
-            if let tableView = run.attributes[.contextView] as? TableView {
-                syncTableView(tableView, with: run)
-                placed.insert(tableView)
+            // A view whose line did not survive this layout pass has no known
+            // position, and its previous frame belongs to a layout that no longer
+            // exists. Hide it rather than let it paint over the text.
+            for view in contextViews {
+                view.isHidden = !placed.contains(view)
             }
-        }
 
-        // A view whose line did not survive this layout pass has no known
-        // position, and its previous frame belongs to a layout that no longer
-        // exists. Hide it rather than let it paint over the text.
-        for view in contextViews {
-            view.isHidden = !placed.contains(view)
+            syncContextViewSelection()
+        } else if !contextViewLocations.isEmpty {
+            contextViewLocations.removeAll(keepingCapacity: true)
         }
 
         syncBlockquoteBars()
-        syncContextViewSelection()
     }
 
     /// Gives every blockquote a bar spanning all of its lines.
@@ -46,6 +52,16 @@ extension MarkdownTextView {
     /// only runs for the lines a redraw touches, which paints a bar spanning
     /// several lines in fragments.
     private func syncBlockquoteBars() {
+        guard documentHasBlockquotes else {
+            if !blockquoteBars.isEmpty {
+                for bar in blockquoteBars {
+                    bar.removeFromSuperview()
+                }
+                blockquoteBars.removeAll(keepingCapacity: true)
+            }
+            return
+        }
+
         let spans = blockquoteLineSpans()
 
         while blockquoteBars.count > spans.count {

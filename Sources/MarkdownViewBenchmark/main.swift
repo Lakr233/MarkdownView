@@ -67,7 +67,7 @@ struct MarkdownViewBenchmark {
 
     @MainActor
     private static func benchmarkCases() -> [BenchmarkCase] {
-        legacyCases() + parserCases() + scalingCases() + streamingCases() + shapeCases() + drawCases() + localeCases() + highlightCases()
+        legacyCases() + parserCases() + scalingCases() + streamingCases() + shapeCases() + drawCases() + localeCases() + highlightCases() + chatBubbleCases()
     }
 
     // MARK: - Code highlighting

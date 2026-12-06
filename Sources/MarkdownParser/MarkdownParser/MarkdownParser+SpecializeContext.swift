@@ -46,21 +46,50 @@ private extension MarkdownParser.SpecializeContext {
         )
     }
 
+    func containsLiftableBlock(in nodes: [MarkdownBlockNode]) -> Bool {
+        for node in nodes {
+            switch node {
+            case .codeBlock, .table, .heading, .thematicBreak, .blockquote:
+                return true
+            case let .bulletedList(_, items), let .numberedList(_, _, items):
+                for item in items where containsLiftableBlock(in: item.children) {
+                    return true
+                }
+            case let .taskList(_, items):
+                for item in items where containsLiftableBlock(in: item.children) {
+                    return true
+                }
+            case .paragraph:
+                break
+            }
+        }
+        return false
+    }
+
     func processNodeInsideListEnvironment(
         _ node: MarkdownBlockNode,
     ) -> [MarkdownBlockNode] {
         switch node {
         case let .bulletedList(isTight, items):
+            guard items.contains(where: { containsLiftableBlock(in: $0.children) }) else {
+                return [node]
+            }
             let processedItems = processItems(items, using: rawListItemByCherryPick)
             return buildBlocks(from: processedItems) { processedItems in
                 .bulletedList(isTight: isTight, items: processedItems)
             }
         case let .numberedList(isTight, start, items):
+            guard items.contains(where: { containsLiftableBlock(in: $0.children) }) else {
+                return [node]
+            }
             let processedItems = processItems(items, using: rawListItemByCherryPick)
             return buildBlocks(from: processedItems) { processedItems, emittedItemCount in
                 .numberedList(isTight: isTight, start: start + emittedItemCount, items: processedItems)
             }
         case let .taskList(isTight, items):
+            guard items.contains(where: { containsLiftableBlock(in: $0.children) }) else {
+                return [node]
+            }
             let processedItems = processItems(items, using: rawTaskListItemByCherryPick)
             return buildBlocks(from: processedItems) { processedItems in
                 .taskList(isTight: isTight, items: processedItems)

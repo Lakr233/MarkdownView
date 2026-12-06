@@ -173,25 +173,93 @@ private struct UTF16Slicer {
     }
 }
 
+/// Result of a single UTF-8 pass checking whether a document can contain
+/// delimited (`$$`, `\[`, `\(`) or inline (`$`, `\(`) math.
+struct MathTriggerScan {
+    let mayContainDelimitedMath: Bool
+    let mayContainInlineMath: Bool
+}
+
+/// Scans the UTF-8 bytes of `text` once to determine whether any math
+/// preprocessing or inline-math AST pass is needed.
+func scanMathTriggers(in text: String) -> MathTriggerScan {
+    @inline(__always)
+    func scanBuffer(_ buffer: UnsafeBufferPointer<UInt8>) -> MathTriggerScan {
+        let count = buffer.count
+        var hasDelimited = false
+        var hasInline = false
+        var previous: UInt8 = 0
+        var i = 0
+        while i < count {
+            let byte = buffer[i]
+            if byte == UInt8(ascii: "$") {
+                hasInline = true
+                if previous == UInt8(ascii: "$") {
+                    hasDelimited = true
+                    break
+                }
+            } else if previous == UInt8(ascii: "\\") {
+                if byte == UInt8(ascii: "(") {
+                    hasDelimited = true
+                    hasInline = true
+                    break
+                }
+                if byte == UInt8(ascii: "[") {
+                    hasDelimited = true
+                    if hasInline {
+                        break
+                    }
+                }
+            }
+            previous = byte
+            i += 1
+        }
+        return MathTriggerScan(
+            mayContainDelimitedMath: hasDelimited,
+            mayContainInlineMath: hasInline,
+        )
+    }
+
+    if let fast = text.utf8.withContiguousStorageIfAvailable(scanBuffer) {
+        return fast
+    }
+    var hasDelimited = false
+    var hasInline = false
+    var previous: UInt8 = 0
+    for byte in text.utf8 {
+        if byte == UInt8(ascii: "$") {
+            hasInline = true
+            if previous == UInt8(ascii: "$") {
+                hasDelimited = true
+                break
+            }
+        } else if previous == UInt8(ascii: "\\") {
+            if byte == UInt8(ascii: "(") {
+                hasDelimited = true
+                hasInline = true
+                break
+            }
+            if byte == UInt8(ascii: "[") {
+                hasDelimited = true
+                if hasInline {
+                    break
+                }
+            }
+        }
+        previous = byte
+    }
+    return MathTriggerScan(
+        mayContainDelimitedMath: hasDelimited,
+        mayContainInlineMath: hasInline,
+    )
+}
+
 /// Whether `text` holds what every delimited math match starts with: `$$`,
 /// `\[` or `\(` (which `\\[` and `\\(` contain).
 ///
 /// Most answers have none, and this byte scan is far cheaper than the regex.
 private func documentMayContainDelimitedMath(_ text: String) -> Bool {
-    var previous: UInt8 = 0
-    for byte in text.utf8 {
-        switch byte {
-        case UInt8(ascii: "$") where previous == UInt8(ascii: "$"):
-            return true
-        case UInt8(ascii: "[") where previous == UInt8(ascii: "\\"),
-             UInt8(ascii: "(") where previous == UInt8(ascii: "\\"):
-            return true
-        default:
-            break
-        }
-        previous = byte
-    }
-    return false
+    scanMathTriggers(in: text).mayContainDelimitedMath
 }
 
 /// Whether a backtick run ends just before `location` with at least one of its
@@ -228,8 +296,10 @@ public extension MarkdownParser {
             document = preprocessText
         }
 
-        func process() {
-            guard documentMayContainDelimitedMath(document) else { return }
+        func process(skipTriggerCheck: Bool = false) {
+            if !skipTriggerCheck {
+                guard documentMayContainDelimitedMath(document) else { return }
+            }
             // UTF-16 code units, so offsets line up with NSString ranges.
             let units = Array(document.utf16)
             var scanned = MathDelimiterScanner.delimitedMath(in: units)

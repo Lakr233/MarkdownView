@@ -60,7 +60,48 @@ extension TextBuilder {
     ) -> BuildResult {
         let context: MarkdownContent = view.content
         let theme: MarkdownTheme = view.theme
+        let decoration: InlineTextDecoration? = view.usesDefaultInlineDecoration
+            ? nil
+            : { [weak view] text in
+                guard let view else { return text }
+                return view.decorate(inlineText: text, theme: theme)
+            }
 
+        return configuredBuilder(
+            context: context,
+            theme: theme,
+            viewProvider: viewProvider,
+            thematicBreakOwner: view,
+        )
+        .withFragmentCache(view.blockFragmentCache)
+        .withHighlightRequester(ObjectIdentifier(view))
+        .withOwnedContextViews(ownedContextViews)
+        .withInlineTextDecoration(decoration)
+        .withDecorationCacheKey(view.effectiveInlineDecorationCacheKey)
+        .build()
+    }
+
+    static func prewarm(
+        content: MarkdownContent,
+        theme: MarkdownTheme,
+        decorationKey: AnyHashable,
+    ) {
+        configuredBuilder(
+            context: content,
+            theme: theme,
+            viewProvider: ReusableViewProvider(),
+            thematicBreakOwner: nil,
+        )
+        .withDecorationCacheKey(decorationKey)
+        .prewarmPureBlocks()
+    }
+
+    private static func configuredBuilder(
+        context: MarkdownContent,
+        theme: MarkdownTheme,
+        viewProvider: ReusableViewProvider,
+        thematicBreakOwner view: MarkdownTextView?,
+    ) -> TextBuilder {
         // Color and font a drawn marker takes from the line it belongs to.
         //
         // The marker's own run leads the line, so its attributes are the ones a
@@ -97,13 +138,6 @@ extension TextBuilder {
 
         return TextBuilder(nodes: context.blocks, context: context, viewProvider: viewProvider)
             .withTheme(theme)
-            .withFragmentCache(view.blockFragmentCache)
-            .withHighlightRequester(ObjectIdentifier(view))
-            .withOwnedContextViews(ownedContextViews)
-            .withInlineTextDecoration { [weak view] text in
-                guard let view else { return text }
-                return view.decorate(inlineText: text, theme: theme)
-            }
             .withBulletDrawing { context, line, lineOrigin, depth in
                 let style = markerStyle(of: line)
                 let column = ListMarkerLayout.column(lineOrigin: lineOrigin, font: style.font)
@@ -186,6 +220,5 @@ extension TextBuilder {
                 context.addLine(to: .init(x: boundingBox.minX + view.bounds.width, y: boundingBox.midY))
                 context.strokePath()
             }
-            .build()
     }
 }

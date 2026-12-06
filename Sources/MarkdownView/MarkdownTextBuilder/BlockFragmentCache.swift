@@ -60,17 +60,25 @@ struct BlockFragmentCache {
     /// any math at all opts out wholesale — it is the rare case, and this keeps
     /// the common one free.
     private let carriesMath: Bool
+    /// The inline decoration cache key these fragments were built with.
+    private let decorationKey: AnyHashable?
 
     init() {
         theme = nil
         localeIdentifier = nil
         carriesMath = false
+        decorationKey = nil
     }
 
-    init(theme: MarkdownTheme, content: MarkdownContent) {
+    init(
+        theme: MarkdownTheme,
+        content: MarkdownContent,
+        decorationKey: AnyHashable? = nil,
+    ) {
         self.theme = theme
         localeIdentifier = content.locale.identifier
         carriesMath = !content.rendered.isEmpty
+        self.decorationKey = decorationKey
         entries.reserveCapacity(content.blocks.count)
     }
 
@@ -80,6 +88,17 @@ struct BlockFragmentCache {
             && localeIdentifier == content.locale.identifier
             && !carriesMath
             && content.rendered.isEmpty
+    }
+
+    /// Whether anything in this cache may be reused for a build with a specific
+    /// inline decoration cache key.
+    func isUsable(
+        with theme: MarkdownTheme,
+        for content: MarkdownContent,
+        decorationKey: AnyHashable?,
+    ) -> Bool {
+        isUsable(with: theme, for: content)
+            && self.decorationKey == decorationKey
     }
 
     /// The fragment built for this block last time.

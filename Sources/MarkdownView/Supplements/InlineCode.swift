@@ -57,51 +57,84 @@ enum InlineCode {
 
     static func attributedString(_ string: String, theme: MarkdownTheme) -> NSAttributedString {
         let font = theme.fonts.codeInline
-        let background = InlineCodeBackground(
-            color: theme.colors.codeBackground,
-            ascent: font.ascender,
-            descent: abs(font.descender),
+        let codeColor = theme.colors.code
+        let bgColor = theme.colors.codeBackground
+        let cacheKey = RenderedCodeKey(
+            string: string,
+            font: font,
+            color: codeColor,
+            backgroundColor: bgColor,
         )
+        if let cached = renderedCache.value(forKey: cacheKey) {
+            return cached
+        }
+        let (background, spacerString) = backgroundAndSpacer(color: bgColor, font: font)
         let result = NSMutableAttributedString()
-        result.append(spacer(background: background, font: font))
+        result.append(spacerString)
         result.append(NSAttributedString(string: string, attributes: [
             .font: font,
-            .foregroundColor: theme.colors.code,
+            .foregroundColor: codeColor,
             .inlineCodeBackground: background,
         ]))
-        result.append(spacer(background: background, font: font))
-        return result
+        result.append(spacerString)
+        if !string.utf8.allSatisfy({ $0 < 0x80 }) {
+            result.fixAttributes(in: NSRange(location: 0, length: result.length))
+        }
+        let immutable = result.copy() as! NSAttributedString
+        renderedCache.setValue(immutable, forKey: cacheKey)
+        return immutable
     }
 
-    /// A blank attachment as wide as the inset. It copies as nothing, so the
-    /// copied text is the code alone.
+    /// A blank attachment as wide as the inset, paired with its background.
+    /// It copies as nothing, so the copied text is the code alone.
     ///
     /// Spacers are shared: the run delegate an attachment carries compares by
     /// identity, so a fresh spacer would make a rebuilt paragraph unequal to
     /// the one it replaces, and the label would typeset it again.
-    private static func spacer(background: InlineCodeBackground, font: PlatformFont) -> NSAttributedString {
-        let key = SpacerKey(background: background, font: font)
-        if let spacer = spacers.value(forKey: key) {
-            return spacer
+    private static func backgroundAndSpacer(
+        color: PlatformColor,
+        font: PlatformFont,
+    ) -> (InlineCodeBackground, NSAttributedString) {
+        let key = SpacerKey(color: color, font: font)
+        if let cached = spacers.value(forKey: key) {
+            return cached
         }
+        let background = InlineCodeBackground(
+            color: color,
+            ascent: font.ascender,
+            descent: abs(font.descender),
+        )
         let attachment = TextLabel.Attachment.hold(
             attrString: NSAttributedString(),
             size: CGSize(width: horizontalInset, height: 0),
         )
-        let spacer = attachment.attributedString(attributes: [
-            .font: font,
-            .inlineCodeBackground: background,
-        ])
-        spacers.setValue(spacer, forKey: key)
-        return spacer
+        let spacerMutable = NSMutableAttributedString(
+            attributedString: attachment.attributedString(attributes: [
+                .font: font,
+                .inlineCodeBackground: background,
+            ]),
+        )
+        spacerMutable.fixAttributes(in: NSRange(location: 0, length: spacerMutable.length))
+        let spacer = spacerMutable.copy() as! NSAttributedString
+        let entry = (background, spacer)
+        spacers.setValue(entry, forKey: key)
+        return entry
     }
 
     private struct SpacerKey: Hashable, @unchecked Sendable {
-        let background: InlineCodeBackground
+        let color: PlatformColor
         let font: PlatformFont
     }
 
-    private static let spacers = LRUCache<SpacerKey, NSAttributedString>(countLimit: 64)
+    private struct RenderedCodeKey: Hashable, @unchecked Sendable {
+        let string: String
+        let font: PlatformFont
+        let color: PlatformColor
+        let backgroundColor: PlatformColor
+    }
+
+    private static let spacers = LRUCache<SpacerKey, (InlineCodeBackground, NSAttributedString)>(countLimit: 64)
+    private static let renderedCache = LRUCache<RenderedCodeKey, NSAttributedString>(countLimit: 1024)
 }
 
 /// The pill behind one inline code span. Spans that look the same compare

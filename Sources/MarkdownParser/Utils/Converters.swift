@@ -12,13 +12,45 @@ extension MarkdownBlockNode {
         guard unsafeNode.nodeType == .list else {
             return MarkdownBlockNode(unsafeNode: unsafeNode).map { [$0] } ?? []
         }
-        let children = Array(unsafeNode.children)
-        let taskFlags = children.map(\.isTaskListItem)
-        guard taskFlags.contains(true), taskFlags.contains(false) else {
-            return MarkdownBlockNode(unsafeNode: unsafeNode).map { [$0] } ?? []
+        var hasTask = false
+        var hasPlain = false
+        for child in unsafeNode.children {
+            if child.isTaskListItem {
+                hasTask = true
+            } else {
+                hasPlain = true
+            }
+            if hasTask, hasPlain {
+                break
+            }
+        }
+        let isTight = unsafeNode.isTightList
+        if hasTask, !hasPlain {
+            return [.taskList(
+                isTight: isTight,
+                items: unsafeNode.children.map(RawTaskListItem.init(unsafeNode:)),
+            )]
+        }
+        if !hasTask {
+            switch unsafeNode.listType {
+            case CMARK_BULLET_LIST:
+                return [.bulletedList(
+                    isTight: isTight,
+                    items: unsafeNode.children.map(RawListItem.init(unsafeNode:)),
+                )]
+            case CMARK_ORDERED_LIST:
+                return [.numberedList(
+                    isTight: isTight,
+                    start: unsafeNode.listStart,
+                    items: unsafeNode.children.map(RawListItem.init(unsafeNode:)),
+                )]
+            default:
+                return MarkdownBlockNode(unsafeNode: unsafeNode).map { [$0] } ?? []
+            }
         }
 
-        let isTight = unsafeNode.isTightList
+        let children = Array(unsafeNode.children)
+        let taskFlags = children.map(\.isTaskListItem)
         var blocks: [MarkdownBlockNode] = []
         var ordinal = unsafeNode.listStart
         var runStart = 0
@@ -226,7 +258,7 @@ extension UnsafeNode {
     }
 
     var isTaskListItem: Bool {
-        nodeType == .taskListItem
+        pointee.extension != nil && nodeType == .taskListItem
     }
 
     var listType: cmark_list_type {

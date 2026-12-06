@@ -59,13 +59,7 @@ struct TableCellStyle {
     /// inline code or a fallback font, keeps its face and gains the bold trait.
     private func headerFont(from font: PlatformFont) -> PlatformFont {
         guard font != theme.fonts.body else { return theme.fonts.bold }
-        #if canImport(UIKit)
-            let traits = font.fontDescriptor.symbolicTraits.union(.traitBold)
-            return font.fontDescriptor.withSymbolicTraits(traits)
-                .map { UIFont(descriptor: $0, size: 0) } ?? font
-        #elseif canImport(AppKit)
-            return font.bold
-        #endif
+        return RenderCaches.boldFont(for: font)
     }
 
     private func applyParagraphStyle(
@@ -73,6 +67,7 @@ struct TableCellStyle {
         alignment: RawTableColumnAlignment,
     ) {
         let range = NSRange(location: 0, length: attributedText.length)
+        guard range.length > 0 else { return }
         let textAlignment: NSTextAlignment = switch alignment {
         case .center:
             .center
@@ -81,15 +76,34 @@ struct TableCellStyle {
         case .left, .none:
             .left
         }
+        let defaultStyle = RenderCaches.paragraphStyle(
+            alignment: textAlignment,
+            lineBreakMode: .byWordWrapping,
+        )
 
-        var updates: [(NSRange, NSMutableParagraphStyle)] = []
+        var hasCustomParagraphStyle = false
+        attributedText.enumerateAttribute(.paragraphStyle, in: range, options: []) { value, _, stop in
+            if value != nil {
+                hasCustomParagraphStyle = true
+                stop.pointee = true
+            }
+        }
+        if !hasCustomParagraphStyle {
+            attributedText.addAttribute(.paragraphStyle, value: defaultStyle, range: range)
+            return
+        }
+
+        var updates: [(NSRange, NSParagraphStyle)] = []
         attributedText.enumerateAttribute(.paragraphStyle, in: range, options: []) {
             value, subRange, _ in
-            let paragraphStyle = (value as? NSParagraphStyle)?.mutableCopy()
-                as? NSMutableParagraphStyle ?? .init()
-            paragraphStyle.alignment = textAlignment
-            paragraphStyle.lineBreakMode = .byWordWrapping
-            updates.append((subRange, paragraphStyle))
+            if let existing = value as? NSParagraphStyle {
+                let paragraphStyle = existing.mutableCopy() as! NSMutableParagraphStyle
+                paragraphStyle.alignment = textAlignment
+                paragraphStyle.lineBreakMode = .byWordWrapping
+                updates.append((subRange, paragraphStyle))
+            } else {
+                updates.append((subRange, defaultStyle))
+            }
         }
         for (subRange, paragraphStyle) in updates {
             attributedText.addAttribute(

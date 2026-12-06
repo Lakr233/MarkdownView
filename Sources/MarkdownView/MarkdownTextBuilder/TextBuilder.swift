@@ -25,6 +25,7 @@ final class TextBuilder {
     private var checkboxDrawing: CheckboxDrawingCallback?
     private var thematicBreakDrawing: DrawingCallback?
     private var inlineTextDecoration: InlineTextDecoration?
+    private var decorationCacheKey: AnyHashable?
 
     init(
         nodes: [MarkdownBlockNode],
@@ -61,8 +62,13 @@ final class TextBuilder {
         return self
     }
 
-    func withInlineTextDecoration(_ decoration: @escaping InlineTextDecoration) -> TextBuilder {
+    func withInlineTextDecoration(_ decoration: InlineTextDecoration?) -> TextBuilder {
         inlineTextDecoration = decoration
+        return self
+    }
+
+    func withDecorationCacheKey(_ key: AnyHashable?) -> TextBuilder {
+        decorationCacheKey = key
         return self
     }
 
@@ -79,7 +85,7 @@ final class TextBuilder {
     /// The code and table views the view showed until this build, the only
     /// ones a cached block may bring back.
     func withOwnedContextViews(_ views: [PlatformView]) -> TextBuilder {
-        ownedContextViews = Set(views.map(ObjectIdentifier.init))
+        ownedContextViews = views.isEmpty ? [] : Set(views.map(ObjectIdentifier.init))
         return self
     }
 
@@ -91,6 +97,8 @@ final class TextBuilder {
         let highlightKeys: Set<Int>
         /// What this build produced, to hand back to the next one.
         let fragmentCache: BlockFragmentCache
+        /// Whether the built document contains at least one blockquote block.
+        let hasBlockquotes: Bool
     }
 
     private var pendingHighlightRequests: [CodeHighlightRequest] = []
@@ -99,26 +107,64 @@ final class TextBuilder {
     private var fragmentCache: BlockFragmentCache = .init()
     private var ownedContextViews: Set<ObjectIdentifier> = []
 
+    private lazy var blockProcessor = BlockProcessor(
+        theme: theme,
+        viewProvider: viewProvider,
+        context: context,
+        thematicBreakDrawing: thematicBreakDrawing,
+        drawingOwner: highlightRequester,
+        inlineTextDecoration: inlineTextDecoration,
+    )
+
+    private lazy var listProcessor = ListProcessor(
+        theme: theme,
+        context: context,
+        bulletDrawing: bulletDrawing,
+        numberedDrawing: numberedDrawing,
+        checkboxDrawing: checkboxDrawing,
+        drawingOwner: highlightRequester,
+        inlineTextDecoration: inlineTextDecoration,
+    )
+
     private var previouslyBuilt = false
     func build() -> BuildResult {
         assert(!previouslyBuilt, "TextBuilder can only be built once.")
         previouslyBuilt = true
         var subviewCollector = [PlatformView]()
-        var nextFragmentCache = BlockFragmentCache(theme: theme, content: context)
+        var nextFragmentCache = BlockFragmentCache(
+            theme: theme,
+            content: context,
+            decorationKey: decorationCacheKey,
+        )
         let hits = reusableHits()
         var fragments = [NSAttributedString]()
         fragments.reserveCapacity(nodes.count)
         var contextViews = [PlatformView?]()
         contextViews.reserveCapacity(nodes.count)
-        // Where each newly built block landed, so its fonts can be resolved
-        // after the fact and the resolved copy kept for the next build.
-        var builtRanges = [(slot: Int, range: NSRange)]()
+        // Only ranges whose blocks may contain unresolved attributes (e.g.
+        // attachments, math, decorated runs) are passed through `fixAttributes`.
+        var rangesNeedingFix = [(slot: Int, range: NSRange)]()
+        var hasBlockquotes = false
+        var canCacheWholeDocument = decorationCacheKey != nil
+        var cachedPureSlotsUpdated = false
+        var pureSlots = [NSAttributedString?](repeating: nil, count: nodes.count)
 
+        text.beginEditing()
         for (index, node) in nodes.enumerated() {
+            if case .blockquote = node {
+                hasBlockquotes = true
+            }
+            if !node.isShareablePureBlock {
+                canCacheWholeDocument = false
+            }
+
             if let hit = hits[index] {
                 text.append(hit.fragment)
                 fragments.append(hit.fragment)
                 contextViews.append(hit.contextView)
+                if node.isShareablePureBlock {
+                    pureSlots[index] = hit.fragment
+                }
                 if let contextView = hit.contextView {
                     subviewCollector.append(contextView)
                     if case let .codeBlock(language, content) = node, let codeView = contextView as? CodeView {
@@ -127,25 +173,79 @@ final class TextBuilder {
                 }
                 continue
             }
+
+            if let decorationCacheKey,
+               node.isShareablePureBlock,
+               let cachedPure = context.cachedPureBlock(at: index, theme: theme, decorationKey: decorationCacheKey)
+            {
+                text.append(cachedPure)
+                fragments.append(cachedPure)
+                contextViews.append(nil)
+                pureSlots[index] = cachedPure
+                continue
+            }
+
             let start = text.length
             let subviewCount = subviewCollector.count
-            let built = processBlock(node, context: context, subviews: &subviewCollector)
+            var needsFixAttributes = false
+            let built = processBlock(
+                node,
+                context: context,
+                subviews: &subviewCollector,
+                needsFixAttributes: &needsFixAttributes,
+            )
             text.append(built)
-            builtRanges.append((fragments.count, NSRange(location: start, length: built.length)))
+            if needsFixAttributes {
+                rangesNeedingFix.append((fragments.count, NSRange(location: start, length: built.length)))
+            }
             fragments.append(built)
+            if node.isShareablePureBlock {
+                pureSlots[index] = built
+                cachedPureSlotsUpdated = true
+            }
             contextViews.append(subviewCollector.count > subviewCount ? subviewCollector.last : nil)
         }
 
-        for run in Self.coalesced(builtRanges.map(\.range)) {
-            text.fixAttributes(in: run)
+        if !rangesNeedingFix.isEmpty {
+            for run in Self.coalesced(rangesNeedingFix.map(\.range)) {
+                text.fixAttributes(in: run)
+            }
+            for (slot, range) in rangesNeedingFix {
+                let resolved = text.attributedSubstring(from: range)
+                fragments[slot] = resolved
+                if nodes[slot].isShareablePureBlock {
+                    pureSlots[slot] = resolved
+                }
+            }
         }
-        for (slot, range) in builtRanges {
-            fragments[slot] = text.attributedSubstring(from: range)
-        }
+        text.endEditing()
 
         for (index, node) in nodes.enumerated() {
             nextFragmentCache.record(fragments[index], contextView: contextViews[index], for: node)
         }
+
+        let finalDocument: NSAttributedString
+        if let decorationCacheKey {
+            if canCacheWholeDocument, subviewCollector.isEmpty, !nodes.isEmpty {
+                let immutable = text.copy() as! NSAttributedString
+                context.storeDocumentRender(.init(
+                    theme: theme,
+                    decorationKey: decorationCacheKey,
+                    document: immutable,
+                    fragmentCache: nextFragmentCache,
+                    hasBlockquotes: hasBlockquotes,
+                ))
+                finalDocument = immutable
+            } else {
+                if cachedPureSlotsUpdated {
+                    context.storePureBlocks(pureSlots, theme: theme, decorationKey: decorationCacheKey)
+                }
+                finalDocument = text
+            }
+        } else {
+            finalDocument = text
+        }
+
         if !pendingHighlightRequests.isEmpty {
             CodeHighlighter.current.scheduleHighlight(
                 requests: pendingHighlightRequests,
@@ -153,11 +253,104 @@ final class TextBuilder {
             )
         }
         return .init(
-            document: text,
+            document: finalDocument,
             subviews: subviewCollector,
             highlightKeys: highlightKeys,
             fragmentCache: nextFragmentCache,
+            hasBlockquotes: hasBlockquotes,
         )
+    }
+
+    /// Pre-renders pure blocks (and whole pure documents) directly into
+    /// `context`'s render cache without creating or touching any `CodeView` or
+    /// `TableView`.
+    func prewarmPureBlocks() {
+        assert(!previouslyBuilt, "TextBuilder can only be built once.")
+        previouslyBuilt = true
+        guard let decorationCacheKey else { return }
+
+        var allPure = true
+        var hasBlockquotes = false
+        for node in nodes {
+            if case .blockquote = node {
+                hasBlockquotes = true
+            }
+            if !node.isShareablePureBlock {
+                allPure = false
+            }
+        }
+
+        if allPure {
+            var nextFragmentCache = BlockFragmentCache(
+            theme: theme,
+            content: context,
+            decorationKey: decorationCacheKey,
+        )
+            var fragments = [NSAttributedString]()
+            fragments.reserveCapacity(nodes.count)
+            var rangesNeedingFix = [(slot: Int, range: NSRange)]()
+            var dummySubviews = [PlatformView]()
+
+            text.beginEditing()
+            for (index, node) in nodes.enumerated() {
+                let start = text.length
+                var needsFixAttributes = false
+                let built = processBlock(
+                    node,
+                    context: context,
+                    subviews: &dummySubviews,
+                    needsFixAttributes: &needsFixAttributes,
+                )
+                text.append(built)
+                if needsFixAttributes {
+                    rangesNeedingFix.append((index, NSRange(location: start, length: built.length)))
+                }
+                fragments.append(built)
+            }
+            if !rangesNeedingFix.isEmpty {
+                for run in Self.coalesced(rangesNeedingFix.map(\.range)) {
+                    text.fixAttributes(in: run)
+                }
+                for (slot, range) in rangesNeedingFix {
+                    fragments[slot] = text.attributedSubstring(from: range)
+                }
+            }
+            text.endEditing()
+
+            for (index, node) in nodes.enumerated() {
+                nextFragmentCache.record(fragments[index], contextView: nil, for: node)
+            }
+            let immutable = text.copy() as! NSAttributedString
+            context.storeDocumentRender(.init(
+                theme: theme,
+                decorationKey: decorationCacheKey,
+                document: immutable,
+                fragmentCache: nextFragmentCache,
+                hasBlockquotes: hasBlockquotes,
+            ))
+            return
+        }
+
+        // Mixed document: pre-render and cache only the pure blocks so no
+        // CodeView or TableView is instantiated during prewarm.
+        var pureSlots = [NSAttributedString?](repeating: nil, count: nodes.count)
+        var dummySubviews = [PlatformView]()
+        for (index, node) in nodes.enumerated() where node.isShareablePureBlock {
+            var needsFixAttributes = false
+            let built = processBlock(
+                node,
+                context: context,
+                subviews: &dummySubviews,
+                needsFixAttributes: &needsFixAttributes,
+            )
+            if needsFixAttributes, let mutable = built as? NSMutableAttributedString {
+                mutable.fixAttributes(in: NSRange(location: 0, length: mutable.length))
+                pureSlots[index] = mutable.copy() as? NSAttributedString ?? mutable
+            } else {
+                pureSlots[index] = built.copy() as? NSAttributedString ?? built
+            }
+        }
+        context.storePureBlocks(pureSlots, theme: theme, decorationKey: decorationCacheKey)
     }
 }
 
@@ -175,7 +368,11 @@ extension TextBuilder {
     /// were cached.
     private func reusableHits() -> [BlockFragmentCache.Hit?] {
         var hits = [BlockFragmentCache.Hit?](repeating: nil, count: nodes.count)
-        guard fragmentCache.isUsable(with: theme, for: context) else { return hits }
+        guard fragmentCache.isUsable(
+            with: theme,
+            for: context,
+            decorationKey: decorationCacheKey,
+        ) else { return hits }
         for (index, node) in nodes.enumerated() {
             guard let hit = fragmentCache.hit(at: index, matching: node) else { continue }
             if let contextView = hit.contextView {
@@ -263,39 +460,40 @@ extension TextBuilder {
         _ node: MarkdownBlockNode,
         context: MarkdownContent,
         subviews: inout [PlatformView],
+        needsFixAttributes: inout Bool,
     ) -> NSAttributedString {
-        let blockProcessor = BlockProcessor(
-            theme: theme,
-            viewProvider: viewProvider,
-            context: context,
-            thematicBreakDrawing: thematicBreakDrawing,
-            drawingOwner: highlightRequester,
-            inlineTextDecoration: inlineTextDecoration,
-        )
-
-        let listProcessor = ListProcessor(
-            theme: theme,
-            context: context,
-            bulletDrawing: bulletDrawing,
-            numberedDrawing: numberedDrawing,
-            checkboxDrawing: checkboxDrawing,
-            drawingOwner: highlightRequester,
-            inlineTextDecoration: inlineTextDecoration,
-        )
-
         switch node {
         case let .heading(level, contents):
-            return blockProcessor.processHeading(level: level, contents: contents)
+            return blockProcessor.processHeading(
+                level: level,
+                contents: contents,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .paragraph(contents):
-            return blockProcessor.processParagraph(contents: contents)
+            return blockProcessor.processParagraph(
+                contents: contents,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .bulletedList(_, items):
-            return listProcessor.processBulletedList(items: items)
+            return listProcessor.processBulletedList(
+                items: items,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .numberedList(_, index, items):
-            return listProcessor.processNumberedList(startAt: index, items: items)
+            return listProcessor.processNumberedList(
+                startAt: index,
+                items: items,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .taskList(_, items):
-            return listProcessor.processTaskList(items: items)
+            return listProcessor.processTaskList(
+                items: items,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case .thematicBreak:
-            return blockProcessor.processThematicBreak()
+            return blockProcessor.processThematicBreak(
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .codeBlock(language, content):
             let highlightKey = CodeHighlighter.current.key(for: content, language: language)
             highlightKeys.insert(highlightKey)
@@ -311,18 +509,37 @@ extension TextBuilder {
                 content: content,
                 highlightMap: highlightMap,
                 highlightKey: highlightKey,
+                needsFixAttributes: &needsFixAttributes,
             )
             subviews.append(result.1)
             return result.0
         case let .blockquote(children):
-            return blockProcessor.processBlockquote(children)
+            return blockProcessor.processBlockquote(
+                children,
+                needsFixAttributes: &needsFixAttributes,
+            )
         case let .table(columnAlignments, rows):
             let result = blockProcessor.processTable(
                 columnAlignments: columnAlignments,
                 rows: rows,
+                needsFixAttributes: &needsFixAttributes,
             )
             subviews.append(result.1)
             return result.0
+        }
+    }
+}
+
+private extension MarkdownBlockNode {
+    /// Whether this block's rendered fragment holds no view-owned references
+    /// (`CodeView`, `TableView`, or `view.bounds.width`-reading thematic break)
+    /// and can be safely cached on its owning `MarkdownContent` slot.
+    var isShareablePureBlock: Bool {
+        switch self {
+        case .paragraph, .heading, .bulletedList, .numberedList, .taskList, .blockquote:
+            true
+        case .codeBlock, .table, .thematicBreak:
+            false
         }
     }
 }

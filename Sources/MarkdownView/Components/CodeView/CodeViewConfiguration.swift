@@ -19,12 +19,35 @@ enum CodeViewConfiguration {
     nonisolated static let lineNumberWidth: CGFloat = 40
     nonisolated static let lineNumberPadding: CGFloat = 8
 
+    static func lineCount(in content: String) -> Int {
+        guard !content.isEmpty else { return 1 }
+        var lines = 1
+        var previousWasCR = false
+        for scalar in content.unicodeScalars {
+            let value = scalar.value
+            if value == 0x0A { // \n
+                if !previousWasCR {
+                    lines += 1
+                }
+                previousWasCR = false
+            } else if value == 0x0D { // \r
+                lines += 1
+                previousWasCR = true
+            } else if value == 0x0B || value == 0x0C || value == 0x85 || value == 0x2028 || value == 0x2029 {
+                lines += 1
+                previousWasCR = false
+            } else {
+                previousWasCR = false
+            }
+        }
+        return lines
+    }
+
     static func intrinsicHeight(
         for content: String,
         theme: MarkdownTheme = .default,
     ) -> CGFloat {
-        let numberOfRows = content.components(separatedBy: .newlines).count
-        return intrinsicHeight(lineCount: numberOfRows, theme: theme)
+        intrinsicHeight(lineCount: lineCount(in: content), theme: theme)
     }
 
     static func intrinsicHeight(

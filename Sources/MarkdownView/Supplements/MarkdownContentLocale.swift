@@ -1,13 +1,11 @@
 import Foundation
+import LRUCache
 
 @MainActor
 enum MarkdownContentLocale {
-    private final class CachedLanguageRuns: NSObject {
-        let runs: [(NSRange, String)]
-
-        init(runs: [(NSRange, String)]) {
-            self.runs = runs
-        }
+    private struct LanguageRunsKey: Hashable, Sendable {
+        let localeIdentifier: String
+        let text: String
     }
 
     private struct LanguageToken {
@@ -16,7 +14,7 @@ enum MarkdownContentLocale {
         var containsHangul: Bool
     }
 
-    private static let cache = NSCache<NSString, CachedLanguageRuns>()
+    private static let cache = LRUCache<LanguageRunsKey, [(NSRange, String)]>(countLimit: 2048)
 
     private static let tokenBoundaryCharacters = CharacterSet.whitespacesAndNewlines
         .union(.punctuationCharacters)
@@ -27,8 +25,10 @@ enum MarkdownContentLocale {
         fallbackLocale: Locale,
     ) {
         guard attributedString.length > 0 else { return }
+        let raw = attributedString.string
+        guard !raw.utf8.allSatisfy({ $0 < 0x80 }) else { return }
 
-        let runs = cachedLanguageRuns(for: attributedString.string, fallbackLocale: fallbackLocale)
+        let runs = cachedLanguageRuns(for: raw, fallbackLocale: fallbackLocale)
         for (range, language) in runs {
             attributedString.addAttribute(
                 .coreTextLanguage,
@@ -49,13 +49,28 @@ enum MarkdownContentLocale {
         in attributedString: NSMutableAttributedString,
         fallbackLocale: Locale,
     ) {
-        applyLanguageAttributes(to: attributedString, fallbackLocale: fallbackLocale)
+        guard attributedString.length > 0 else { return }
+        let raw = attributedString.string
         let fullRange = NSRange(location: 0, length: attributedString.length)
+        if raw.utf8.allSatisfy({ $0 < 0x80 }) {
+            // Pure ASCII has no CJK/Arabic/Hebrew language runs. Still fix
+            // attributes in case a custom font lacks glyphs, unless callers
+            // handle ASCII directly.
+            attributedString.fixAttributes(in: fullRange)
+            return
+        }
+
+        let runs = cachedLanguageRuns(for: raw, fallbackLocale: fallbackLocale)
+        for (range, language) in runs {
+            attributedString.addAttribute(
+                .coreTextLanguage,
+                value: language,
+                range: range,
+            )
+        }
         attributedString.fixAttributes(in: fullRange)
-        attributedString.enumerateAttribute(.coreTextLanguage, in: fullRange, options: []) { value, range, _ in
-            guard let language = value as? String,
-                  !affectsShaping(language)
-            else { return }
+        guard !runs.isEmpty else { return }
+        for (range, language) in runs where !affectsShaping(language) {
             attributedString.removeAttribute(.coreTextLanguage, range: range)
         }
     }
@@ -194,31 +209,35 @@ enum MarkdownContentLocale {
         return "zh-Hant-\(region.identifier)"
     }
 
-    private static func characterRanges(in string: String) -> [NSRange] {
-        var ranges = [NSRange]()
-        var cursor = string.startIndex
-        while cursor < string.endIndex {
-            let next = string.index(after: cursor)
-            ranges.append(NSRange(cursor ..< next, in: string))
-            cursor = next
-        }
-        return ranges
-    }
-
     private static func cachedLanguageRuns(
         for string: String,
         fallbackLocale: Locale,
     ) -> [(NSRange, String)] {
-        let key = "\(fallbackLocale.identifier)|\(string)" as NSString
-        if let cached = cache.object(forKey: key) {
-            return cached.runs
+        let key = LanguageRunsKey(
+            localeIdentifier: fallbackLocale.identifier,
+            text: string,
+        )
+        if let cached = cache.value(forKey: key) {
+            return cached
         }
 
-        let ranges = characterRanges(in: string)
-        let tokens = languageTokens(in: string, ranges: ranges)
+        // Token-level disambiguation only affects Han characters sharing a
+        // token with Kana or Hangul. Skip building tokens when the string
+        // contains neither.
+        var hasKanaOrHangul = false
+        for scalar in string.unicodeScalars {
+            let value = scalar.value
+            if isHiragana(value) || isKatakana(value) || isHangul(value) {
+                hasKanaOrHangul = true
+                break
+            }
+        }
+
+        let tokens = hasKanaOrHangul ? languageTokens(in: string) : []
         var runs = [(NSRange, String)]()
         var currentLanguage: String?
         var runStart = 0
+        var utf16Offset = 0
         var tokenIndex = 0
 
         func flush(until location: Int) {
@@ -226,13 +245,16 @@ enum MarkdownContentLocale {
             runs.append((NSRange(location: runStart, length: location - runStart), currentLanguage))
         }
 
-        for (character, range) in zip(string, ranges) {
-            while tokenIndex < tokens.count, tokens[tokenIndex].range.upperBound <= range.location {
-                tokenIndex += 1
-            }
+        for character in string {
+            let charLength = character.utf16.count
             var token: LanguageToken?
-            if tokenIndex < tokens.count, NSLocationInRange(range.location, tokens[tokenIndex].range) {
-                token = tokens[tokenIndex]
+            if hasKanaOrHangul {
+                while tokenIndex < tokens.count, tokens[tokenIndex].range.upperBound <= utf16Offset {
+                    tokenIndex += 1
+                }
+                if tokenIndex < tokens.count, NSLocationInRange(utf16Offset, tokens[tokenIndex].range) {
+                    token = tokens[tokenIndex]
+                }
             }
             let language = languageIdentifier(
                 for: character,
@@ -240,22 +262,28 @@ enum MarkdownContentLocale {
                 fallbackLocale: fallbackLocale,
             )
             if language != currentLanguage {
-                flush(until: range.location)
+                flush(until: utf16Offset)
                 currentLanguage = language
-                runStart = range.location
+                runStart = utf16Offset
             }
+            utf16Offset += charLength
         }
 
-        flush(until: string.utf16.count)
-        cache.setObject(CachedLanguageRuns(runs: runs), forKey: key)
+        flush(until: utf16Offset)
+        cache.setValue(runs, forKey: key)
         return runs
     }
 
-    private static func languageTokens(in string: String, ranges: [NSRange]) -> [LanguageToken] {
+    private static func languageTokens(in string: String) -> [LanguageToken] {
         var tokens = [LanguageToken]()
         var currentToken: LanguageToken?
+        var utf16Offset = 0
 
-        for (character, range) in zip(string, ranges) {
+        for character in string {
+            let charLength = character.utf16.count
+            let range = NSRange(location: utf16Offset, length: charLength)
+            utf16Offset += charLength
+
             var isBoundary = true
             var containsKana = false
             var containsHangul = false
