@@ -26,7 +26,7 @@ import MarkdownParser
 /// takes belongs in ``Appearance``. Leaving something out is the dangerous
 /// direction: two attachments that compare equal let the label keep a layout
 /// built for the other one.
-final class ContextViewAttachment: TextLabel.Attachment, Hashable {
+final class ContextViewAttachment: TextLabel.Attachment {
     /// Everything about the block that reaches the screen.
     struct Appearance: Equatable, @unchecked Sendable {
         enum Kind: Equatable {
@@ -66,18 +66,22 @@ final class ContextViewAttachment: TextLabel.Attachment, Hashable {
         payload.representation
     }
 
-    nonisolated static func == (lhs: ContextViewAttachment, rhs: ContextViewAttachment) -> Bool {
-        if lhs === rhs {
+    // NSObject equality, not `Equatable`: see `HolderAttachment` (FlowDown #452).
+    nonisolated override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? ContextViewAttachment else { return false }
+        if self === other {
             return true
         }
-        return lhs.payload.appearance == rhs.payload.appearance
-            && lhs.payload.representation.isEqual(to: rhs.payload.representation)
+        return payload.appearance == other.payload.appearance
+            && payload.representation.isEqual(to: other.payload.representation)
     }
 
-    nonisolated func hash(into hasher: inout Hasher) {
+    nonisolated override var hash: Int {
+        var hasher = Hasher()
         hasher.combine(payload.representation.string)
         hasher.combine(payload.appearance.size.width)
         hasher.combine(payload.appearance.size.height)
+        return hasher.finalize()
     }
 }
 
