@@ -14,7 +14,7 @@ import Litext
 /// room are interchangeable, and compare equal. Rebuilding a document makes new
 /// ones; comparing them by value lets the label see the text before an edit as
 /// unchanged and keep the lines it typeset for it.
-private final class HolderAttachment: TextLabel.Attachment, Hashable {
+private final class HolderAttachment: TextLabel.Attachment {
     /// What equality reads, fixed at creation so it never touches main-actor state.
     private struct Payload: Hashable, @unchecked Sendable {
         let representation: NSAttributedString
@@ -49,12 +49,18 @@ private final class HolderAttachment: TextLabel.Attachment, Hashable {
         payload.representation
     }
 
-    nonisolated static func == (lhs: HolderAttachment, rhs: HolderAttachment) -> Bool {
-        lhs === rhs || lhs.payload == rhs.payload
+    // Equality goes through NSObject's `-isEqual:`/`-hash`, never a Swift
+    // `Equatable` conformance: the Swift 6.0 runtime in iOS 18.0-18.3 bridges
+    // `-[_SwiftObject isEqual:]` to `==` and dereferences a nil argument, which
+    // `NSAttributedString` passes when it compares a run with an attribute-less
+    // neighbour (FlowDown #452, swiftlang/swift#76797).
+    nonisolated override func isEqual(_ object: Any?) -> Bool {
+        guard let other = object as? HolderAttachment else { return false }
+        return self === other || payload == other.payload
     }
 
-    nonisolated func hash(into hasher: inout Hasher) {
-        hasher.combine(payload)
+    nonisolated override var hash: Int {
+        payload.hashValue
     }
 }
 
