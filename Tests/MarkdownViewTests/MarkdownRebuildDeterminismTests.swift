@@ -1,3 +1,4 @@
+import Litext
 import MarkdownParser
 @testable import MarkdownView
 import Testing
@@ -8,260 +9,145 @@ import Testing
     import AppKit
 #endif
 
-/// Every content change rebuilds the whole document today. Anything that makes
-/// that cheaper — caching a block, reusing an inline run, skipping work that
-/// looks unchanged — is only safe if the document it produces is the one a
-/// full rebuild would have produced.
-///
-/// These pin that down: same input, same document, no matter how many times or
-/// through which view it was built.
+@MainActor
 struct MarkdownRebuildDeterminismTests {
-    /// The first build of a document warms what the later ones reuse: a pooled
-    /// code view has no width yet, a table has never measured its columns, and
-    /// the heights they reserve in the text differ until they have. Comparisons
-    /// start from the second build.
-    @MainActor
+    private nonisolated static let equalityMarkdown = "Intro with `inline code` and $x^2$ math.\n\n- first item\n- second item\n  1. nested one\n  2. nested two\n- [x] done task\n\n---\n\n```swift\nlet value = 1\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |"
+
     private func warmedView(_ markdown: String, width: CGFloat = 480) -> MarkdownTextView {
-        let view = RenderProbe.view(markdown, width: width)
-        RenderProbe.show(markdown, in: view, width: width)
-        return view
+        let view = RenderProbe.view(markdown, width: width); RenderProbe.show(markdown, in: view, width: width); return view
     }
 
-    /// The fragment the cache is currently holding for a block, if any.
-    @MainActor
     private func cachedFragment(_ view: MarkdownTextView, at index: Int) -> NSAttributedString? {
-        guard view.content.blocks.indices.contains(index),
-              view.blockFragmentCache.isUsable(with: view.theme, for: view.content)
-        else { return nil }
+        guard view.content.blocks.indices.contains(index), view.blockFragmentCache.isUsable(with: view.theme, for: view.content) else { return nil }
         return view.blockFragmentCache.fragment(at: index, matching: view.content.blocks[index])
     }
 
-    @MainActor
+    // MARK: - BlockFragmentCache
+
     @Test
-    func `A block that did not change is not built again`() {
-        // Not an implementation detail worth hiding: a stream rebuilds the whole
-        // document per token, and losing this quietly costs a third of every
-        // update while every other test still passes.
-        let markdown = """
-        第一段 first paragraph stays put.
+    func `BlockFragmentCache isUsable invalidates on theme, locale, math, and decorationKey changes`() {
+        let plain = RenderProbe.content("Hello world", locale: Locale(identifier: "en_US"))
+        let otherLocale = RenderProbe.content("Hello world", locale: Locale(identifier: "ja_JP"))
+        let math = RenderProbe.content("Inline $x^2$ math", locale: Locale(identifier: "en_US"))
+        #expect(!math.rendered.isEmpty)
 
-        第二段 second paragraph also stays.
+        var altTheme = MarkdownTheme.default; altTheme.colors.body = .systemRed
+        let cache = BlockFragmentCache(theme: .default, content: plain, decorationKey: "key-a")
+        #expect(!BlockFragmentCache().isUsable(with: .default, for: plain, decorationKey: nil))
+        #expect(cache.isUsable(with: .default, for: plain) && cache.isUsable(with: .default, for: plain, decorationKey: "key-a"))
+        #expect(!cache.isUsable(with: altTheme, for: plain, decorationKey: "key-a"))
+        #expect(!cache.isUsable(with: .default, for: otherLocale, decorationKey: "key-a"))
+        #expect(!cache.isUsable(with: .default, for: math, decorationKey: "key-a"))
+        #expect(!cache.isUsable(with: .default, for: plain, decorationKey: "key-b"))
+        #expect(!cache.isUsable(with: .default, for: plain, decorationKey: nil))
 
-        - 列表项 a bullet that stays
-        """
+        let mathCache = BlockFragmentCache(theme: .default, content: math, decorationKey: "key-a")
+        #expect(!mathCache.isUsable(with: .default, for: math, decorationKey: "key-a") && !mathCache.isUsable(with: .default, for: plain, decorationKey: "key-a"))
+    }
+
+    @Test
+    func `Unchanged blocks stay cached while theme changes rebuild all blocks`() {
+        let markdown = "第一段 first paragraph stays put.\n\n第二段 second paragraph also stays.\n\n- 列表项 a bullet that stays"
         let view = warmedView(markdown)
         let before = (0 ..< 3).map { cachedFragment(view, at: $0) }
         #expect(before.allSatisfy { $0 != nil })
-
         RenderProbe.show(markdown + "\n\n新的一段 a paragraph arrives.", in: view)
-        let after = (0 ..< 3).map { cachedFragment(view, at: $0) }
+        #expect(zip(before, (0 ..< 3).map { cachedFragment(view, at: $0) }).allSatisfy { $0 === $1 } && cachedFragment(view, at: 3) != nil)
 
-        #expect(zip(before, after).allSatisfy { $0 === $1 })
-        #expect(cachedFragment(view, at: 3) != nil)
+        let themed = warmedView("一段中文 paragraph with text.")
+        let beforeTheme = cachedFragment(themed, at: 0)
+        #expect(beforeTheme != nil)
+        var theme = themed.theme; theme.fonts.body = .systemFont(ofSize: 28)
+        themed.theme = theme; RenderProbe.layout(themed)
+        #expect(cachedFragment(themed, at: 0) !== beforeTheme && RenderProbe.font(at: "paragraph", in: themed.textLabelView.attributedText)?.pointSize == 28)
     }
 
-    @MainActor
+    // MARK: - Rebuild determinism
+
     @Test
-    func `A theme change builds every block again`() {
-        let markdown = "一段中文 paragraph with text."
-        let view = warmedView(markdown)
-        let before = cachedFragment(view, at: 0)
-        #expect(before != nil)
+    func `Rebuilds match across fresh/reused content, streaming, pools, shrinking, reset, and widths`() {
+        let doc = RenderProbeDocument.everything
+        let view = warmedView(doc), first = view.textLabelView.attributedText, second = RenderProbe.show(doc, in: view)
+        RenderProbe.expectEqualDigest(first, second)
 
-        var theme = view.theme
-        theme.fonts.body = .systemFont(ofSize: 28)
-        view.theme = theme
-        RenderProbe.layout(view)
-
-        #expect(cachedFragment(view, at: 0) !== before)
-        #expect(RenderProbe.font(at: "paragraph", in: view.textLabelView.attributedText)?.pointSize == 28)
-    }
-
-    @MainActor
-    @Test
-    func `Rebuilding the same content twice yields the same document`() {
-        let view = warmedView(RenderProbeDocument.everything)
-        let first = RenderProbe.digest(view.textLabelView.attributedText)
-
-        let second = RenderProbe.digest(
-            RenderProbe.show(RenderProbeDocument.everything, in: view),
-        )
-
-        #expect(first == second, "\(RenderProbe.firstDifference(first, second))")
-    }
-
-    @MainActor
-    @Test
-    func `A rebuild from a fresh content object matches a reused one`() {
-        // Streaming callers build a new `MarkdownContent` per update, so the
-        // per-content inline cache is empty every time; a one-shot caller reuses
-        // one. Both have to render the same thing.
-        let view = warmedView(RenderProbeDocument.everything)
-        let reused = RenderProbe.content(RenderProbeDocument.everything)
-
-        view.setContentImmediately(reused)
-        _ = view.boundingSize(for: 480)
-        let firstPass = RenderProbe.digest(view.textLabelView.attributedText)
-
-        view.setContentImmediately(reused)
-        _ = view.boundingSize(for: 480)
-        let secondPass = RenderProbe.digest(view.textLabelView.attributedText)
-
-        let fresh = RenderProbe.digest(
-            RenderProbe.show(RenderProbeDocument.everything, in: view),
-        )
-
-        #expect(firstPass == secondPass, "\(RenderProbe.firstDifference(firstPass, secondPass))")
-        #expect(secondPass == fresh, "\(RenderProbe.firstDifference(secondPass, fresh))")
-    }
-
-    @MainActor
-    @Test
-    func `Two views with separate pools build the same document`() {
-        let left = warmedView(RenderProbeDocument.everything)
-        let right = warmedView(RenderProbeDocument.everything)
-
-        let leftDigest = RenderProbe.digest(left.textLabelView.attributedText)
-        let rightDigest = RenderProbe.digest(right.textLabelView.attributedText)
-
-        #expect(leftDigest == rightDigest, "\(RenderProbe.firstDifference(leftDigest, rightDigest))")
-    }
-
-    @MainActor
-    @Test
-    func `A streamed document ends where a one-shot document does`() {
-        let markdown = RenderProbeDocument.everything
-        let characters = Array(markdown)
-        let step = max(1, characters.count / 24)
+        let reused = RenderProbe.content(doc)
+        view.setContentImmediately(reused); _ = view.boundingSize(for: 480); let pass1 = view.textLabelView.attributedText
+        view.setContentImmediately(reused); _ = view.boundingSize(for: 480); let pass2 = view.textLabelView.attributedText
+        RenderProbe.expectEqualDigest(pass1, pass2)
+        RenderProbe.expectEqualDigest(pass2, RenderProbe.show(doc, in: view))
+        RenderProbe.expectEqualDigest(warmedView(doc).textLabelView.attributedText, second)
 
         let streamed = MarkdownTextView()
-        var cursor = 0
-        while cursor < characters.count {
-            cursor = min(characters.count, cursor + step)
-            RenderProbe.show(String(characters[0 ..< cursor]), in: streamed)
-        }
-        // The last prefix is the whole document, but the pooled views reached it
-        // through every intermediate state; settle once more so the comparison is
-        // against a fully applied layout.
-        RenderProbe.show(markdown, in: streamed)
-
-        let oneShot = warmedView(markdown)
-
-        let streamedDigest = RenderProbe.digest(streamed.textLabelView.attributedText)
-        let oneShotDigest = RenderProbe.digest(oneShot.textLabelView.attributedText)
-
-        #expect(
-            streamedDigest == oneShotDigest,
-            "\(RenderProbe.firstDifference(streamedDigest, oneShotDigest))",
-        )
+        for prefix in RenderProbe.prefixes(of: doc, step: max(1, doc.count / 24)) { RenderProbe.show(prefix, in: streamed) }
+        RenderProbe.show(doc, in: streamed)
+        let oneShot = warmedView(doc)
+        RenderProbe.expectEqualDigest(streamed.textLabelView.attributedText, oneShot.textLabelView.attributedText)
         #expect(streamed.boundingSize(for: 480).height == oneShot.boundingSize(for: 480).height)
+
+        let pooled = warmedView(doc), initialCodes = pooled.codeViews, initialTables = pooled.tableViews
+        #expect(initialCodes.count == 1 && initialTables.count == 1)
+        for _ in 0 ..< 5 { RenderProbe.show(doc, in: pooled) }
+        #expect(pooled.contextViews.count == 2 && pooled.codeViews.count == 1 && pooled.codeViews[0] === initialCodes[0] && pooled.tableViews.count == 1 && pooled.tableViews[0] === initialTables[0])
+        #expect(pooled.subviews.filter { $0 is CodeView }.count == 1 && pooled.subviews.filter { $0 is TableView }.count == 1)
+
+        pooled.reset(); RenderProbe.layout(pooled)
+        #expect(pooled.contextViews.isEmpty && pooled.textLabelView.attributedText.length == 0 && pooled.subviews.filter { $0 is CodeView || $0 is TableView }.isEmpty)
+
+        let prefix = "# 标题\n\n一段中文 paragraph.\n\n```swift\nlet answer = 42\n```"
+        let shrunk = warmedView(prefix + "\n\n| A | B |\n| - | - |\n| 1 | 2 |\n\nTrailing.")
+        RenderProbe.show(prefix, in: shrunk)
+        RenderProbe.expectEqualDigest(shrunk.textLabelView.attributedText, warmedView(prefix).textLabelView.attributedText)
+        #expect(shrunk.tableViews.isEmpty)
+
+        let wide = warmedView(doc, width: 900), narrow = warmedView(doc, width: 320)
+        #expect(wide.textLabelView.attributedText.string == narrow.textLabelView.attributedText.string && wide.boundingSize(for: 900).height < narrow.boundingSize(for: 320).height)
     }
 
-    @MainActor
+    // MARK: - Rebuild equality & layout retention
+
+    @Test(arguments: [
+        "- first\n- second\n- third", "1. one\n2. two\n3. three", "- [ ] open\n- [x] done",
+        "Before\n\n---\n\nAfter", "Run `swift test` now", "Math $x^2$ inline",
+        "```swift\nlet value = 1\n```", "| a | b |\n| - | - |\n| 1 | 2 |",
+        "- first item\n- second item\n  1. nested one\n  2. nested two\n- [x] done task",
+        "- a\n  1. b\n  2. c", "Intro with `inline code` and $x^2$ math.", "Intro with $x^2$ math.",
+        "Intro with $x^2$ math.\n\n- item", "Intro.\n\n```swift\nlet value = 1\n```\n\n| a | b |\n| - | - |\n| 1 | 2 |",
+        "Intro.\n\n---\n\n```swift\nlet value = 1\n```", equalityMarkdown,
+    ])
+    func `Rebuilding unchanged content keeps the label's layout`(_ markdown: String) {
+        let view = MarkdownTextView(); view.frame = CGRect(x: 0, y: 0, width: 400, height: 800)
+        view.setContentImmediately(MarkdownContent(markdown: markdown, theme: .default))
+        let layout = view.textLabelView.textLayout
+        view.setContentImmediately(MarkdownContent(markdown: markdown, theme: .default))
+        #expect(view.textLabelView.textLayout === layout)
+    }
+
     @Test
-    func `Repeated rebuilds neither accumulate nor drop context views`() {
-        let markdown = RenderProbeDocument.everything
-        let view = warmedView(markdown)
+    func `Markers compare by drawn appearance and per-block font resolution matches whole-document sweep`() throws {
+        let owner = ObjectIdentifier(MarkdownTextView.self)
+        let first = MarkLineDrawingAction(mark: .bullet(depth: 1), theme: .default, owner: owner) { _, _, _ in }
+        let same = MarkLineDrawingAction(mark: .bullet(depth: 1), theme: .default, owner: owner) { _, _, _ in }
+        let deeper = MarkLineDrawingAction(mark: .bullet(depth: 2), theme: .default, owner: owner) { _, _, _ in }
+        var theme = MarkdownTheme.default; theme.colors.body = .systemRed
+        let recolored = MarkLineDrawingAction(mark: .bullet(depth: 1), theme: theme, owner: owner) { _, _, _ in }
+        #expect(first.isEqual(same) && !first.isEqual(deeper) && !first.isEqual(recolored))
 
-        let codeViews = view.contextViews.filter { $0 is CodeView }.count
-        let tableViews = view.contextViews.filter { $0 is TableView }.count
-        #expect(codeViews == 1)
-        #expect(tableViews == 1)
+        let view = RenderProbe.view(RenderProbeDocument.everything)
+        var checked = 0
+        for (index, node) in view.content.blocks.enumerated() {
+            guard let fragment = view.blockFragmentCache.fragment(at: index, matching: node) else { continue }
+            checked += 1; #expect(fragment.string.hasSuffix("\n"), "block \(index)")
+        }
+        #expect(checked > 0)
+        try RenderProbe.expectFixedAttributes(view.textLabelView.attributedText)
 
-        for _ in 0 ..< 5 {
-            RenderProbe.show(markdown, in: view)
+        for sample in ["中文段落 with English mixed in.", "日本語の段落です。", "한국어 문단입니다.", "emoji 🎉 in a paragraph 🚀", "# 标题里的中文 heading", "> 引用里的中文 quote", "- 列表里的中文 bullet"] {
+            try RenderProbe.expectFixedAttributes(RenderProbe.show(sample, in: MarkdownTextView()))
         }
 
-        #expect(view.contextViews.count == codeViews + tableViews)
-        #expect(view.contextViews.filter { $0 is CodeView }.count == codeViews)
-        #expect(view.contextViews.filter { $0 is TableView }.count == tableViews)
-        // Anything the builder stopped using has to leave the hierarchy too,
-        // otherwise a stale code view keeps painting over the text.
-        #expect(view.subviews.filter { $0 is CodeView }.count == codeViews)
-        #expect(view.subviews.filter { $0 is TableView }.count == tableViews)
-    }
-
-    @MainActor
-    @Test
-    func `Rebuilding reuses the pooled context views rather than new ones`() {
-        let markdown = RenderProbeDocument.everything
-        let view = warmedView(markdown)
-
-        let firstCode = view.contextViews.compactMap { $0 as? CodeView }
-        let firstTable = view.contextViews.compactMap { $0 as? TableView }
-
-        RenderProbe.show(markdown, in: view)
-
-        let secondCode = view.contextViews.compactMap { $0 as? CodeView }
-        let secondTable = view.contextViews.compactMap { $0 as? TableView }
-
-        #expect(firstCode.count == secondCode.count)
-        #expect(firstTable.count == secondTable.count)
-        #expect(zip(firstCode, secondCode).allSatisfy { $0 === $1 })
-        #expect(zip(firstTable, secondTable).allSatisfy { $0 === $1 })
-    }
-
-    @MainActor
-    @Test
-    func `Emptying a view releases everything it was showing`() {
-        let view = warmedView(RenderProbeDocument.everything)
-        #expect(!view.contextViews.isEmpty)
-
-        view.reset()
-        RenderProbe.layout(view)
-
-        #expect(view.contextViews.isEmpty)
-        #expect(view.textLabelView.attributedText.length == 0)
-        #expect(view.subviews.filter { $0 is CodeView || $0 is TableView }.isEmpty)
-    }
-
-    @MainActor
-    @Test
-    func `A document shrinking back to a prefix matches building that prefix`() {
-        // Editing and regeneration both walk content backwards, which is where a
-        // cache keyed on "what changed" is easiest to get wrong.
-        let prefix = """
-        # 标题
-
-        一段中文 paragraph.
-
-        ```swift
-        let answer = 42
-        ```
-        """
-        let longer = prefix + """
-
-
-        | A | B |
-        | - | - |
-        | 1 | 2 |
-
-        Trailing.
-        """
-
-        let view = warmedView(longer)
-        RenderProbe.show(prefix, in: view)
-        let shrunk = RenderProbe.digest(view.textLabelView.attributedText)
-
-        let direct = RenderProbe.digest(warmedView(prefix).textLabelView.attributedText)
-
-        #expect(shrunk == direct, "\(RenderProbe.firstDifference(shrunk, direct))")
-        #expect(view.contextViews.filter { $0 is TableView }.isEmpty)
-    }
-
-    @MainActor
-    @Test
-    func `Layout width does not leak into the built document`() {
-        // Only line breaking may depend on the width. The attributed string the
-        // builder produces must not, or a cache keyed on content alone would be
-        // wrong the moment the window is resized.
-        let wide = warmedView(RenderProbeDocument.everything, width: 900)
-        let narrow = warmedView(RenderProbeDocument.everything, width: 320)
-
-        let wideText = wide.textLabelView.attributedText.string
-        let narrowText = narrow.textLabelView.attributedText.string
-
-        #expect(wideText == narrowText)
-        #expect(wide.boundingSize(for: 900).height < narrow.boundingSize(for: 320).height)
+        let reuseMd = "中文第一段 stays put.\n\n中文第二段 also stays."
+        let reuseView = RenderProbe.view(reuseMd)
+        RenderProbe.show(reuseMd + "\n\n新的一段 arrives.", in: reuseView)
+        try RenderProbe.expectFixedAttributes(reuseView.textLabelView.attributedText)
     }
 }

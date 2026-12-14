@@ -54,7 +54,7 @@ public final class MarkdownParser: Sendable {
                     lineEnd = utf8[lineStart...].firstIndex(of: lf) ?? markdown.endIndex
                 }
                 while currentLine < line {
-                    guard lineEnd < markdown.endIndex else { return nil }
+                    guard lineEnd < markdown.endIndex else { return inclusiveEnd ? markdown.endIndex : nil }
                     lineStart = utf8.index(after: lineEnd)
                     lineEnd = utf8[lineStart...].firstIndex(of: lf) ?? markdown.endIndex
                     currentLine += 1

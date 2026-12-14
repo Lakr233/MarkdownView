@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    name: Lint
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Ensure SwiftLint is installed
+        run: command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
+      - name: Run lint checks
+        run: ./Script/lint.sh
+
+  swift-test:
+    name: Swift Test
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show toolchain
+        run: swift --version
+      - name: Run SwiftPM test suite
+        run: swift test
+
+  xcode-platforms:
+    name: Xcode Multi-Platform Build
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Show Xcode version
+        run: xcodebuild -version
+      - name: Ensure SwiftLint and xcbeautify are installed
+        run: |
+          command -v swiftlint >/dev/null 2>&1 || brew install swiftlint
+          command -v xcbeautify >/dev/null 2>&1 || brew install xcbeautify
+      - name: Run multi-platform Xcode build gate
+        env:
+          DERIVED_DATA_PATH: ${{ runner.temp }}/markdownview-deriveddata
+        run: ./Script/test.sh

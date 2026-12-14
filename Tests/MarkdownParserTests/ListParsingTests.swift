@@ -3,33 +3,11 @@ import Testing
 
 struct ListParsingTests {
     @Test
-    func `Lists mixing task and plain items stay homogeneous`() {
-        let result = MarkdownParser().parse("""
-        - [ ] task
-        - plain
-        - [x] done
-        """)
-
-        #expect(result.document.count == 3)
-        guard result.document.count == 3 else { return }
-
-        guard case let .taskList(_, firstItems) = result.document[0] else {
-            Issue.record("Expected first segment to be a task list")
-            return
-        }
-        guard case let .bulletedList(_, plainItems) = result.document[1] else {
-            Issue.record("Expected middle segment to be a plain bulleted list")
-            return
-        }
-        guard case let .taskList(_, lastItems) = result.document[2] else {
-            Issue.record("Expected last segment to be a task list")
-            return
-        }
-
-        #expect(firstItems.count == 1)
-        #expect(firstItems.first?.isCompleted == false)
-        #expect(plainItems.count == 1)
-        #expect(lastItems.count == 1)
-        #expect(lastItems.first?.isCompleted == true)
+    func `Lists mixing task and plain items stay homogeneous`() throws {
+        let document = MarkdownParser().parse("- [ ] task\n- plain\n- [x] done").document
+        try #require(document.count == 3)
+        #expect(try #require(document[0].taskItems).map(\.isCompleted) == [false])
+        #expect(try #require(document[1].bulletedItems).count == 1)
+        #expect(try #require(document[2].taskItems).map(\.isCompleted) == [true])
     }
 }

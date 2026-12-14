@@ -1,391 +1,184 @@
-import Litext
-import LitextAnimation
-@testable import MarkdownView
-import Testing
-
-#if canImport(UIKit)
-    import UIKit
-
-    private typealias HostWindow = UIWindow
-#elseif canImport(AppKit)
-    import AppKit
-
-    private typealias HostWindow = NSWindow
-#endif
-
 #if !targetEnvironment(macCatalyst)
+    import Litext
+    import LitextAnimation
+    @testable import MarkdownView
+    import Testing
+
+    #if canImport(UIKit)
+        import UIKit
+        private typealias HostWindow = UIWindow
+    #elseif canImport(AppKit)
+        import AppKit
+        private typealias HostWindow = NSWindow
+    #endif
+
     @MainActor
     struct MarkdownStreamViewTests {
         private static let paragraphs = (0 ..< 6).map { "Paragraph \($0) of an answer that streams in." }
+        private static let table = "Intro.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1"
 
-        private func content(_ markdown: String) -> MarkdownContent {
-            MarkdownContent(markdown: markdown, theme: .default)
+        private func content(_ markdown: String, isStreaming: Bool = false) -> MarkdownContent {
+            MarkdownContent(markdown: markdown, theme: .default, isStreaming: isStreaming)
         }
 
-        /// A stream view in a window, showing the first paragraph.
-        private func makeHostedView(identity: AnyHashable? = nil) -> (MarkdownStreamView, HostWindow) {
-            let frame = CGRect(x: 0, y: 0, width: 400, height: 600)
-            let view = MarkdownStreamView()
-            view.frame = frame
+        private func makeHostedView(_ view: MarkdownStreamView = MarkdownStreamView(), identity: AnyHashable? = nil, streaming: Bool = false, intervals: ClosedRange<TimeInterval>? = nil) -> (MarkdownStreamView, HostWindow) {
+            let frame = CGRect(x: 0, y: 0, width: 400, height: 600); view.frame = frame
             #if canImport(UIKit)
-                let window = UIWindow(frame: frame)
-                window.addSubview(view)
+                let window = UIWindow(frame: frame); window.addSubview(view)
             #elseif canImport(AppKit)
-                let window = NSWindow(
-                    contentRect: frame,
-                    styleMask: [.titled, .resizable],
-                    backing: .buffered,
-                    defer: true,
-                )
-                window.contentView = view
+                let window = NSWindow(contentRect: frame, styleMask: [.titled, .resizable], backing: .buffered, defer: true); window.contentView = view
             #endif
-            view.streamIdentity = identity
-            view.setContentImmediately(content(Self.paragraphs[0]))
+            view.streamIdentity = identity; view.setContentImmediately(content(Self.paragraphs[0]))
+            if streaming { view.isStreaming = true }
+            if let intervals { view.rebuildIntervals = intervals }
             return (view, window)
         }
 
-        private func waitForPendingRebuild() async throws {
-            for _ in 0 ..< 30 {
-                try await Task.sleep(nanoseconds: 10_000_000)
-            }
+        private func animatableCells(of table: TableView) throws -> [LTXAnimatableLabel] { try table.cellViews.map { try #require($0 as? LTXAnimatableLabel) } }
+
+        private func makeStreamedTable() throws -> (MarkdownStreamView, HostWindow, TableView) {
+            let (view, window) = makeHostedView(streaming: true, intervals: 0 ... 0)
+            view.setContent(content(Self.table))
+            let table = try #require(view.firstTableView)
+            view.setContent(content(Self.table + "23"))
+            #expect(view.firstTableView === table)
+            return (view, window, table)
         }
 
+        private func waitForPendingRebuild() async throws { for _ in 0 ..< 30 { try await Task.sleep(nanoseconds: 10_000_000) } }
+
         @Test
-        func `streamed text fades in`() {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
+        func `Streamed text and repaired emphasis fade in, while immediate, idle, offscreen, and identity-switched updates do not`() {
+            let (view, window) = makeHostedView(streaming: true, intervals: 0 ... 0)
             view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(view.streamLabel.isAnimating)
-            #expect(view.content.blocks.count == 2)
-            _ = window
-        }
+            #expect(view.streamLabel.isAnimating && view.content.blocks.count == 2)
 
-        /// With the tail closed, `**bo` already shows as bold, so `**bold`
-        /// only appends to it and the new letters fade in.
-        @Test
-        func `streamed emphasis fades in as it grows`() {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
             let intro = Self.paragraphs[0] + "\n\n"
-            view.setContent(MarkdownContent(markdown: intro + "Hello **bo", isStreaming: true))
-            view.setContent(MarkdownContent(markdown: intro + "Hello **bold", isStreaming: true))
-            #expect(view.streamLabel.isAnimating)
-            #expect(view.textLabelView.attributedText.string.hasSuffix("Hello bold\n"))
-            _ = window
-        }
-
-        @Test
-        func `content set immediately never animates`() {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
+            view.setContent(content(intro + "Hello **bo", isStreaming: true))
+            view.setContent(content(intro + "Hello **bold", isStreaming: true))
+            #expect(view.streamLabel.isAnimating && view.textLabelView.attributedText.string.hasSuffix("Hello bold\n"))
             view.setContentImmediately(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(!view.streamLabel.isAnimating)
-            _ = window
+            #expect(!view.streamLabel.isAnimating); _ = window
+
+            let (idle, idleWin) = makeHostedView(); idle.throttleInterval = nil
+            idle.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
+            #expect(idle.content.blocks.count == 2 && !idle.streamLabel.isAnimating); _ = idleWin
+
+            let offscreen = MarkdownStreamView(); offscreen.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
+            offscreen.setContentImmediately(content(Self.paragraphs[0])); offscreen.isStreaming = true
+            offscreen.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
+            #expect(offscreen.content.blocks.count == 2 && !offscreen.streamLabel.isAnimating && offscreen.textLabelView.lineRenderer is InlineCodeLineRenderer)
+
+            let (switched, switchWin) = makeHostedView(identity: "first", streaming: true)
+            switched.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
+            #expect(switched.streamLabel.isAnimating)
+            switched.streamIdentity = "second"; #expect(!switched.streamLabel.isAnimating); _ = switchWin
         }
 
         @Test
-        func `a view that is not streaming behaves like a plain markdown view`() {
-            let (view, window) = makeHostedView()
-            view.throttleInterval = nil
-            view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(view.content.blocks.count == 2)
-            #expect(!view.streamLabel.isAnimating)
-            _ = window
-        }
-
-        @Test
-        func `a view outside a window never animates`() {
-            let view = MarkdownStreamView()
-            view.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
-            view.setContentImmediately(content(Self.paragraphs[0]))
-            view.isStreaming = true
-            view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(view.content.blocks.count == 2)
-            #expect(!view.streamLabel.isAnimating)
-        }
-
-        @Test
-        func `another item ends the animation and appears at once`() {
-            let (view, window) = makeHostedView(identity: "first")
-            view.isStreaming = true
-            view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(view.streamLabel.isAnimating)
-            view.streamIdentity = "second"
-            #expect(!view.streamLabel.isAnimating)
-            _ = window
-        }
-
-        @Test
-        func `rebuilds are paced and ending the stream shows what is waiting`() async throws {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            // Far longer than the test, however busy the main actor is.
-            view.rebuildIntervals = 1000 ... 1000
-            view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            #expect(view.content.blocks.count == 2)
-            // Inside the wait: held back.
-            view.setContent(content(Self.paragraphs[0 ... 2].joined(separator: "\n\n")))
-            view.setContent(content(Self.paragraphs[0 ... 3].joined(separator: "\n\n")))
-            try await waitForPendingRebuild()
-            #expect(view.content.blocks.count == 2, "\(view.content.blocks.count) blocks")
-            view.isStreaming = false
-            #expect(view.content.blocks.count == 4)
-            _ = window
-        }
-
-        @Test
-        func `content set immediately drops what the stream held back`() async throws {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            view.rebuildIntervals = 0.05 ... 0.05
-            view.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
-            view.setContent(content(Self.paragraphs[0 ... 2].joined(separator: "\n\n")))
-            view.setContentImmediately(content("Replaced."))
-            try await waitForPendingRebuild()
-            #expect(view.content.blocks.count == 1)
-            _ = window
-        }
-
-        @Test
-        func `the wait between rebuilds follows their cost`() {
+        func `Rebuilds are cost-paced, flush when streaming ends, and cancel on immediate set`() async throws {
             let range: ClosedRange<TimeInterval> = (1.0 / 30) ... (1.0 / 8)
             #expect(MarkdownStreamView.rebuildInterval(forCost: 0.0005, load: 0.15, within: range) == 1.0 / 30)
             #expect(abs(MarkdownStreamView.rebuildInterval(forCost: 0.009, load: 0.15, within: range) - 0.06) < 1e-9)
             #expect(MarkdownStreamView.rebuildInterval(forCost: 0.05, load: 0.15, within: range) == 1.0 / 8)
+
+            let (paced, pacedWin) = makeHostedView(streaming: true, intervals: 1000 ... 1000)
+            paced.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
+            #expect(paced.content.blocks.count == 2)
+            paced.setContent(content(Self.paragraphs[0 ... 2].joined(separator: "\n\n")))
+            paced.setContent(content(Self.paragraphs[0 ... 3].joined(separator: "\n\n")))
+            try await waitForPendingRebuild(); #expect(paced.content.blocks.count == 2)
+            paced.isStreaming = false; #expect(paced.content.blocks.count == 4); _ = pacedWin
+
+            let (cancelled, cancelWin) = makeHostedView(streaming: true, intervals: 0.05 ... 0.05)
+            cancelled.setContent(content(Self.paragraphs[0 ... 1].joined(separator: "\n\n")))
+            cancelled.setContent(content(Self.paragraphs[0 ... 2].joined(separator: "\n\n")))
+            cancelled.setContentImmediately(content("Replaced."))
+            try await waitForPendingRebuild(); #expect(cancelled.content.blocks.count == 1); _ = cancelWin
         }
 
         @Test
-        func `streamed code fades in inside its block`() {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
+        func `Streamed code fades in inside its block and keeps fading when a highlight arrives`() throws {
+            let (view, window) = makeHostedView(streaming: true, intervals: 0 ... 0)
             view.setContent(content("Intro.\n\n```swift\nlet a = 1\n"))
-            let codeView = try? #require(view.contextViews.compactMap { $0 as? CodeView }.first)
-            #expect(codeView?.textView.animator != nil)
+            let codeView = try #require(view.firstCodeView); #expect(codeView.textView.animator != nil)
             view.setContent(content("Intro.\n\n```swift\nlet a = 1\nlet b = 2\n"))
-            #expect(view.contextViews.compactMap { $0 as? CodeView }.first === codeView)
-            #expect(codeView?.textView.isAnimating == true)
-            view.isStreaming = false
-            view.setContentImmediately(content("Intro.\n\n```swift\nlet a = 1\nlet b = 2\n```"))
-            #expect(codeView?.textView.animator == nil)
-            _ = window
-        }
-
-        @Test
-        func `a finished highlight keeps streamed code fading`() throws {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
-            view.setContent(content("Intro.\n\n```swift\nlet a = 1\n"))
-            view.setContent(content("Intro.\n\n```swift\nlet a = 1\nlet b = 2\n"))
-            let codeView = try #require(view.contextViews.compactMap { $0 as? CodeView }.first)
+            #expect(view.firstCodeView === codeView && codeView.textView.isAnimating)
+            codeView.setContent(codeView.content, highlightMap: [NSRange(location: 0, length: 3): .keyword])
             #expect(codeView.textView.isAnimating)
-            // The highlight arrives for the code already on screen: only colours change.
-            let code = codeView.content
-            codeView.setContent(code, highlightMap: [NSRange(location: 0, length: 3): .keyword])
-            #expect(codeView.textView.isAnimating)
-            _ = window
+            view.isStreaming = false; view.setContentImmediately(content("Intro.\n\n```swift\nlet a = 1\nlet b = 2\n```"))
+            #expect(codeView.textView.animator == nil); _ = window
         }
 
         @Test
-        func `the body keeps its inline code pill`() {
-            let view = MarkdownStreamView()
-            #expect(view.textLabelView.lineRenderer is InlineCodeLineRenderer)
-        }
-
-        // MARK: - Tables
-
-        private static let table = "Intro.\n\n| Name | Value |\n| --- | --- |\n| alpha | 1"
-
-        private func tableView(in view: MarkdownStreamView) throws -> TableView {
-            try #require(view.contextViews.compactMap { $0 as? TableView }.first)
-        }
-
-        /// The table's cells, which a stream can animate only as animatable
-        /// labels.
-        private func animatableCells(of table: TableView) throws -> [LTXAnimatableLabel] {
-            try table.cellViews.map { try #require($0 as? LTXAnimatableLabel) }
-        }
-
-        /// A stream view in a window that streams a table whose last cell
-        /// just grew from `1` to `123`.
-        private func makeStreamedTable() throws -> (MarkdownStreamView, HostWindow, TableView) {
-            let (view, window) = makeHostedView()
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
-            view.setContent(content(Self.table))
-            let table = try tableView(in: view)
-            view.setContent(content(Self.table + "23"))
-            #expect(try tableView(in: view) === table)
-            return (view, window, table)
-        }
-
-        @Test
-        func `streamed text fades in inside a table cell`() throws {
-            let (_, window, table) = try makeStreamedTable()
-            let cells = try animatableCells(of: table)
-            #expect(cells.map(\.attributedText.string) == ["Name", "Value", "alpha", "123"])
-            #expect(cells.last?.isAnimating == true)
-            // Cells whose text did not change stay as they are.
-            #expect(cells.dropLast().allSatisfy { !$0.isAnimating })
-            _ = window
-        }
-
-        @Test
-        func `a new table row fades in`() throws {
+        func `Streamed table cells and new rows fade in, offscreen and replaced tables do not, and ending/identity switches stop animations`() throws {
             let (view, window, table) = try makeStreamedTable()
-            view.setContent(content(Self.table + "23\n| beta | 2"))
             let cells = try animatableCells(of: table)
-            #expect(cells.count == 6)
-            #expect(cells[safe: 4]?.attributedText.string == "beta")
-            #expect(cells[safe: 4]?.isAnimating == true)
-            #expect(cells[safe: 5]?.isAnimating == true)
-            _ = window
-        }
+            #expect(cells.map(\.attributedText.string) == ["Name", "Value", "alpha", "123"] && cells.last?.isAnimating == true && cells.dropLast().allSatisfy { !$0.isAnimating })
 
-        @Test
-        func `a table outside a window never animates`() throws {
-            let view = MarkdownStreamView()
-            view.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
-            view.setContentImmediately(content(Self.paragraphs[0]))
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
-            view.setContent(content(Self.table))
             view.setContent(content(Self.table + "23\n| beta | 2"))
-            let cells = try animatableCells(of: tableView(in: view))
-            #expect(cells.count == 6)
-            #expect(cells.allSatisfy { !$0.isAnimating })
-        }
+            let grown = try animatableCells(of: table)
+            #expect(grown.count == 6 && grown[safe: 4]?.attributedText.string == "beta" && grown[safe: 4]?.isAnimating == true && grown[safe: 5]?.isAnimating == true)
 
-        @Test
-        func `a table view taking another table shows it at once`() throws {
-            let (view, window, table) = try makeStreamedTable()
-            #expect(try animatableCells(of: table).last?.isAnimating == true)
-            // Same place, another table: the pooled view takes it.
             view.setContent(content("Intro.\n\n| Fruit | Count |\n| --- | --- |\n| pear | 40"))
-            #expect(try tableView(in: view) === table)
-            let cells = try animatableCells(of: table)
-            #expect(cells.map(\.attributedText.string) == ["Fruit", "Count", "pear", "40"])
-            #expect(cells.allSatisfy { !$0.isAnimating })
-            _ = window
+            #expect(view.firstTableView === table)
+            let swapped = try animatableCells(of: table)
+            #expect(swapped.map(\.attributedText.string) == ["Fruit", "Count", "pear", "40"] && swapped.allSatisfy { !$0.isAnimating }); _ = window
+
+            let offscreen = MarkdownStreamView(); offscreen.frame = CGRect(x: 0, y: 0, width: 400, height: 600)
+            offscreen.setContentImmediately(content(Self.paragraphs[0])); offscreen.isStreaming = true; offscreen.rebuildIntervals = 0 ... 0
+            offscreen.setContent(content(Self.table)); offscreen.setContent(content(Self.table + "23\n| beta | 2"))
+            let offCells = try animatableCells(of: try #require(offscreen.firstTableView))
+            #expect(offCells.count == 6 && offCells.allSatisfy { !$0.isAnimating })
+
+            let (endView, endWin, endTable) = try makeStreamedTable(), endCell = try #require(try animatableCells(of: endTable).last)
+            endView.isStreaming = false; #expect(endCell.isAnimating)
+            endView.setContentImmediately(content(Self.table + "23")); #expect(endCell.animator == nil && !endCell.isAnimating); _ = endWin
+
+            let (idView, idWin, idTable) = try makeStreamedTable()
+            idView.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\n"))
+            idView.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\nlet b = 2\n"))
+            let idCode = try #require(idView.firstCodeView)
+            #expect(try animatableCells(of: idTable).last?.isAnimating == true && idCode.textView.isAnimating)
+            idView.streamIdentity = "another"
+            #expect(try animatableCells(of: idTable).allSatisfy { !$0.isAnimating } && !idCode.textView.isAnimating)
+            idView.setContent(content(Self.table + "234\n\n```swift\nlet a = 1\nlet b = 2\nlet c = 3\n"))
+            #expect(try animatableCells(of: idTable).allSatisfy { !$0.isAnimating } && !idCode.textView.isAnimating); _ = idWin
         }
 
         @Test
-        func `ending the stream lets a table's text in flight finish`() throws {
-            let (view, window, table) = try makeStreamedTable()
-            let cell = try #require(try animatableCells(of: table).last)
-            view.isStreaming = false
-            #expect(cell.isAnimating)
-            view.setContentImmediately(content(Self.table + "23"))
-            #expect(cell.animator == nil)
-            #expect(!cell.isAnimating)
-            _ = window
-        }
-
-        @Test
-        func `another item ends the animations inside its blocks`() throws {
-            let (view, window, table) = try makeStreamedTable()
-            view.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\n"))
-            view.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\nlet b = 2\n"))
-            let codeView = try #require(view.contextViews.compactMap { $0 as? CodeView }.first)
-            #expect(try animatableCells(of: table).last?.isAnimating == true)
-            #expect(codeView.textView.isAnimating)
-            view.streamIdentity = "another"
-            #expect(try animatableCells(of: table).allSatisfy { !$0.isAnimating })
-            #expect(!codeView.textView.isAnimating)
-            // The other item's text, streamed into the same views, shows at once.
-            view.setContent(content(Self.table + "234\n\n```swift\nlet a = 1\nlet b = 2\nlet c = 3\n"))
-            #expect(try animatableCells(of: table).allSatisfy { !$0.isAnimating })
-            #expect(!codeView.textView.isAnimating)
-            _ = window
-        }
-
-        // MARK: - The effect blocks fade in with
-
-        @Test
-        func `blocks fade in the way the body does`() throws {
+        func `Blocks mirror body animator timelines, track replacements, honour nil animator, and allow subclass effects`() throws {
             let (view, window) = makeHostedView()
-            let configuration = LTXFadeInAnimator.Configuration(duration: 0.5, curve: .linear, maxBatches: 32)
-            view.animator = LTXFadeInAnimator(configuration: configuration)
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
+            let config = LTXFadeInAnimator.Configuration(duration: 0.5, curve: .linear, maxBatches: 32)
+            view.animator = LTXFadeInAnimator(configuration: config); view.isStreaming = true; view.rebuildIntervals = 0 ... 0
             view.setContent(content(Self.table + "\n\n```swift\nlet a = 1\n"))
-            let codeView = try #require(view.contextViews.compactMap { $0 as? CodeView }.first)
-            let labels = try [codeView.textView] + animatableCells(of: tableView(in: view))
-            for label in labels {
-                let animator = try #require(label.animator as? LTXFadeInAnimator)
-                #expect(animator.configuration == configuration)
-                #expect(animator !== view.animator)
-            }
-            // Every label keeps a timeline of its own.
-            let animators = Set(labels.compactMap { $0.animator.map { ObjectIdentifier($0) } })
-            #expect(animators.count == labels.count)
-            _ = window
-        }
+            let labels = try [try #require(view.firstCodeView).textView] + animatableCells(of: try #require(view.firstTableView))
+            for label in labels { let anim = try #require(label.animator as? LTXFadeInAnimator); #expect(anim.configuration == config && anim !== view.animator) }
+            #expect(Set(labels.compactMap { $0.animator.map { ObjectIdentifier($0) } }).count == labels.count); _ = window
 
-        @Test
-        func `a new body effect reaches the blocks`() throws {
-            let (view, window, table) = try makeStreamedTable()
-            let cell = try #require(try animatableCells(of: table).last)
-            let configuration = LTXFadeInAnimator.Configuration(duration: 1)
-            view.animator = LTXFadeInAnimator(configuration: configuration)
-            #expect(!cell.isAnimating)
-            view.setContent(content(Self.table + "234"))
-            #expect((cell.animator as? LTXFadeInAnimator)?.configuration == configuration)
-            #expect(cell.isAnimating)
-            _ = window
-        }
+            let (repView, repWin, repTable) = try makeStreamedTable(), cell = try #require(try animatableCells(of: repTable).last)
+            let newConfig = LTXFadeInAnimator.Configuration(duration: 1)
+            repView.animator = LTXFadeInAnimator(configuration: newConfig); #expect(!cell.isAnimating)
+            repView.setContent(content(Self.table + "234"))
+            #expect((cell.animator as? LTXFadeInAnimator)?.configuration == newConfig && cell.isAnimating); _ = repWin
 
-        @Test
-        func `without a body effect blocks show their text at once`() throws {
-            let (view, window) = makeHostedView()
-            view.animator = nil
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
-            view.setContent(content(Self.table))
-            view.setContent(content(Self.table + "23"))
-            let cells = try animatableCells(of: tableView(in: view))
-            #expect(cells.allSatisfy { $0.animator == nil && !$0.isAnimating })
-            _ = window
-        }
+            let (nilView, nilWin) = makeHostedView(); nilView.animator = nil; nilView.isStreaming = true; nilView.rebuildIntervals = 0 ... 0
+            nilView.setContent(content(Self.table)); nilView.setContent(content(Self.table + "23"))
+            #expect(try animatableCells(of: try #require(nilView.firstTableView)).allSatisfy { $0.animator == nil && !$0.isAnimating }); _ = nilWin
 
-        @Test
-        func `a subclass gives blocks an effect of its own`() throws {
-            let frame = CGRect(x: 0, y: 0, width: 400, height: 600)
-            let view = BlockEffectStreamView()
-            view.frame = frame
-            #if canImport(UIKit)
-                let window = UIWindow(frame: frame)
-                window.addSubview(view)
-            #elseif canImport(AppKit)
-                let window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: true)
-                window.contentView = view
-            #endif
-            view.setContentImmediately(content(Self.paragraphs[0]))
-            view.isStreaming = true
-            view.rebuildIntervals = 0 ... 0
-            view.setContent(content(Self.table + "\n\n```swift\nlet a = 1\n"))
-            view.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\nlet b = 2\n"))
-            let codeView = try #require(view.contextViews.compactMap { $0 as? CodeView }.first)
-            let cells = try animatableCells(of: tableView(in: view))
-            #expect(codeView.textView.animator is BlockEffect)
-            #expect(codeView.textView.isAnimating)
-            #expect(cells.allSatisfy { $0.animator is BlockEffect })
-            #expect(cells.last?.isAnimating == true)
-            #expect(!(view.animator is BlockEffect))
-            _ = window
+            let (subView, subWin) = makeHostedView(BlockEffectStreamView(), streaming: true, intervals: 0 ... 0)
+            subView.setContent(content(Self.table + "\n\n```swift\nlet a = 1\n"))
+            subView.setContent(content(Self.table + "23\n\n```swift\nlet a = 1\nlet b = 2\n"))
+            let subCode = try #require(subView.firstCodeView), subCells = try animatableCells(of: try #require(subView.firstTableView))
+            #expect(subCode.textView.animator is BlockEffect && subCode.textView.isAnimating && subCells.allSatisfy { $0.animator is BlockEffect } && subCells.last?.isAnimating == true && !(subView.animator is BlockEffect))
+            _ = subWin
         }
     }
 
-    /// Stands for an effect of a subclass's own.
-    @MainActor
-    private final class BlockEffect: LTXFadeInAnimator {}
+    @MainActor private final class BlockEffect: LTXFadeInAnimator {}
 
     @MainActor
     private final class BlockEffectStreamView: MarkdownStreamView {
-        override func makeBlockAnimator() -> (any LTXTextAnimator)? {
-            BlockEffect()
-        }
+        override func makeBlockAnimator() -> (any LTXTextAnimator)? { BlockEffect() }
     }
 #endif

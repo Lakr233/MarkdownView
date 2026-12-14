@@ -1,3 +1,5 @@
+import Foundation
+import Litext
 import MarkdownParser
 @testable import MarkdownView
 import Testing
@@ -8,527 +10,187 @@ import Testing
     import AppKit
 #endif
 
-/// Counts the layouts a label builds, which is a whole-document typeset each.
+@MainActor
 private final class CountingTextLabelView: MarkdownTextLabelView {
     var layoutsBuilt = 0
-
-    override func makeTextLayout(_ attributedText: NSAttributedString) -> TextLabel.Layout {
-        layoutsBuilt += 1
-        return super.makeTextLayout(attributedText)
-    }
+    override func makeTextLayout(_ attributedText: NSAttributedString) -> TextLabel.Layout { layoutsBuilt += 1; return super.makeTextLayout(attributedText) }
 }
 
-/// Code blocks and tables are kept in the fragment cache with their views,
-/// and a finished highlight colours its code view without rebuilding the
-/// document. Both only pay off if nothing the reader sees, copies or selects
-/// changes, so every test here checks the rendered result as well as the
-/// work that was skipped.
+@MainActor
 struct MarkdownContextViewCacheTests {
-    private static let document = """
-    Intro paragraph.
+    private static let document = "Intro paragraph.\n\n```swift\nlet first = 1\n```\n\n| Name | Value |\n| :-- | --: |\n| alpha | 1 |\n| beta | 2 |\n\n```python\nprint(\"second\")\n```\n\nClosing paragraph."
 
-    ```swift
-    let first = 1
-    ```
-
-    | Name | Value |
-    | :-- | --: |
-    | alpha | 1 |
-    | beta | 2 |
-
-    ```python
-    print("second")
-    ```
-
-    Closing paragraph.
-    """
-
-    @MainActor
     private func countingView(_ markdown: String, width: CGFloat = 480) -> (MarkdownTextView, CountingTextLabelView) {
-        let label = CountingTextLabelView()
-        let view = MarkdownTextView(textLabelView: label)
-        // Twice, so the pooled views have been laid out once and the heights
-        // they reserve have settled.
-        RenderProbe.show(markdown, in: view, width: width)
-        RenderProbe.show(markdown, in: view, width: width)
+        let label = CountingTextLabelView(), view = MarkdownTextView(textLabelView: label)
+        RenderProbe.show(markdown, in: view, width: width); RenderProbe.show(markdown, in: view, width: width)
         return (view, label)
     }
 
-    @MainActor
-    private func codeViews(in view: MarkdownTextView) -> [CodeView] {
-        view.contextViews.compactMap { $0 as? CodeView }
-    }
-
-    @MainActor
-    private func tableViews(in view: MarkdownTextView) -> [TableView] {
-        view.contextViews.compactMap { $0 as? TableView }
-    }
-
-    /// The code each block holds, trimmed the way the code view shows it.
     private func codeSources(_ markdown: String) -> [String] {
-        MarkdownParser().parse(markdown).document.compactMap { block in
-            guard case let .codeBlock(_, content) = block else { return nil }
-            return content.deletingSuffix(of: .whitespacesAndNewlines)
-        }
+        MarkdownParser().parse(markdown).document.compactMap { if case let .codeBlock(_, content) = $0 { content.deletingSuffix(of: .whitespacesAndNewlines) } else { nil } }
     }
 
-    @MainActor
-    private func copiedText(_ view: MarkdownTextView) -> String? {
-        view.textLabelView.selectAll()
-        defer { view.textLabelView.clearSelection() }
-        return view.textLabelView.selectedPlainText()
-    }
-
-    /// Code views in the order their attachments appear in the document.
-    @MainActor
     private func placedCodeViews(in text: NSAttributedString) -> [CodeView] {
-        var result: [CodeView] = []
-        text.enumerateAttribute(
-            .contextView,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, _, _ in
-            if let codeView = value as? CodeView {
-                result.append(codeView)
-            }
-        }
-        return result
+        text.attributeRuns(for: .contextView, as: CodeView.self).map(\.value)
     }
 
-    @MainActor
-    private func distinctColors(in codeView: CodeView) -> Set<String> {
-        let text = codeView.textView.attributedText
-        var colors: Set<String> = []
-        text.enumerateAttribute(
-            .foregroundColor,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, _, _ in
-            guard let color = value as? PlatformColor else { return }
-            colors.insert(String(describing: color))
-        }
-        return colors
-    }
-
-    /// The paragraph height reserved in the document for `contextView`.
-    @MainActor
-    private func reservedHeight(for contextView: PlatformView, in text: NSAttributedString) -> CGFloat? {
-        var height: CGFloat?
-        text.enumerateAttribute(
-            .contextView,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, range, stop in
-            guard let placed = value as? PlatformView, placed === contextView else { return }
-            let style = text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
-            height = style?.minimumLineHeight
-            stop.pointee = true
-        }
-        return height
+    private func expectRebuild(label: CountingTextLabelView, after mutate: () -> Void, sourceLocation: SourceLocation = #_sourceLocation) {
+        let before = label.layoutsBuilt; mutate(); #expect(label.layoutsBuilt > before, sourceLocation: sourceLocation)
     }
 
     // MARK: - Work skipped
 
-    @MainActor
     @Test
-    func `Rebuilding an unchanged document with code and tables does not typeset it again`() throws {
+    func `Unchanged rebuild skips typesetting and finished highlights update code views in place`() throws {
         let (view, label) = countingView(Self.document)
-        let digest = RenderProbe.digest(view.textLabelView.attributedText)
-        let copied = try #require(copiedText(view))
-        let views = view.contextViews.map(ObjectIdentifier.init)
-        let layouts = label.layoutsBuilt
-
-        for _ in 0 ..< 3 {
-            RenderProbe.show(Self.document, in: view)
-        }
-
-        #expect(label.layoutsBuilt == layouts)
+        let digest = RenderProbe.digest(view.textLabelView.attributedText), copied = try #require(view.copiedText())
+        let views = view.contextViews.map(ObjectIdentifier.init), layouts = label.layoutsBuilt
+        for _ in 0 ..< 3 { RenderProbe.show(Self.document, in: view) }
+        #expect(label.layoutsBuilt == layouts && view.copiedText() == copied && view.contextViews.map(ObjectIdentifier.init) == views && view.codeViews.map(\.content) == codeSources(Self.document))
         let after = RenderProbe.digest(view.textLabelView.attributedText)
         #expect(after == digest, "\(RenderProbe.firstDifference(digest, after))")
-        #expect(copiedText(view) == copied)
-        #expect(view.contextViews.map(ObjectIdentifier.init) == views)
-        #expect(codeViews(in: view).map(\.content) == codeSources(Self.document))
-    }
 
-    @MainActor
-    @Test
-    func `A finished highlight colours its code view without touching the document`() throws {
-        // Unique source, so nothing has highlighted it yet.
-        let source = "let onlyInHighlightCompletionTest = \"\(UUID().uuidString)\""
-        let markdown = "Before.\n\n```swift\n\(source)\n```\n\nAfter."
-        let (view, label) = countingView(markdown)
-        let codeView = try #require(codeViews(in: view).first)
-        #expect(distinctColors(in: codeView).count == 1)
-
-        let document = view.textLabelView.attributedText
-        let layouts = label.layoutsBuilt
-
-        let blocks = MarkdownParser().parse(markdown).document
-        guard case let .codeBlock(language, content) = try #require(blocks.first(where: {
-            if case .codeBlock = $0 {
-                true
-            } else {
-                false
-            }
-        })) else { return }
+        let source = "let onlyInHighlightCompletionTest = \"\(UUID().uuidString)\"", markdown = "Before.\n\n```swift\n\(source)\n```\n\nAfter."
+        let (hlView, hlLabel) = countingView(markdown), codeView = try #require(hlView.firstCodeView)
+        #expect(RenderProbe.distinctColors(in: codeView).count == 1)
+        let doc = hlView.textLabelView.attributedText, hlLayouts = hlLabel.layoutsBuilt
+        guard case let .codeBlock(language, content) = try #require(MarkdownParser().parse(markdown).document.first { if case .codeBlock = $0 { true } else { false } }) else { return }
         let key = CodeHighlighter.current.key(for: content, language: language)
         _ = CodeHighlighter.current.highlight(key: key, content: content, language: language)
-        NotificationCenter.default.post(
-            name: CodeHighlighter.highlightDidUpdateNotification,
-            object: nil,
-            userInfo: [CodeHighlighter.highlightedKeysUserInfoKey: Set([key])],
-        )
-        RenderProbe.layout(view)
+        NotificationCenter.default.post(name: CodeHighlighter.highlightDidUpdateNotification, object: nil, userInfo: [CodeHighlighter.highlightedKeysUserInfoKey: Set([key])])
+        RenderProbe.layout(hlView)
+        #expect(hlView.textLabelView.attributedText === doc && hlLabel.layoutsBuilt == hlLayouts && hlView.firstCodeView === codeView)
+        #expect(RenderProbe.distinctColors(in: codeView).count > 1 && codeView.textView.attributedText.string == source && codeView.highlightedKey == key)
 
-        #expect(view.textLabelView.attributedText === document)
-        #expect(label.layoutsBuilt == layouts)
-        #expect(codeViews(in: view).first === codeView)
-        #expect(distinctColors(in: codeView).count > 1)
-        #expect(codeView.textView.attributedText.string == source)
-        #expect(codeView.highlightedKey == key)
-    }
-
-    @MainActor
-    @Test
-    func `A cached code block whose highlight arrived in between is coloured on the next build`() throws {
-        let source = "let pickedUpOnReuse = \"\(UUID().uuidString)\""
-        let markdown = "```swift\n\(source)\n```"
-        let (view, _) = countingView(markdown)
-        let codeView = try #require(codeViews(in: view).first)
-        #expect(distinctColors(in: codeView).count == 1)
-
-        // Warm the cache without telling anyone, so only the next build can
-        // notice.
-        let key = try #require(codeView.highlightKey)
-        _ = CodeHighlighter.current.highlight(key: key, content: source + "\n", language: "swift")
-        RenderProbe.show(markdown, in: view)
-
-        #expect(codeViews(in: view).first === codeView)
-        #expect(distinctColors(in: codeView).count > 1)
-        #expect(codeView.textView.attributedText.string == source)
+        let reuseSrc = "let pickedUpOnReuse = \"\(UUID().uuidString)\"", reuseMd = "```swift\n\(reuseSrc)\n```"
+        let (reuseView, _) = countingView(reuseMd), reuseCode = try #require(reuseView.firstCodeView)
+        #expect(RenderProbe.distinctColors(in: reuseCode).count == 1)
+        _ = CodeHighlighter.current.highlight(key: reuseCode.highlightKey, content: reuseSrc + "\n", language: "swift")
+        RenderProbe.show(reuseMd, in: reuseView)
+        #expect(reuseView.firstCodeView === reuseCode && RenderProbe.distinctColors(in: reuseCode).count > 1 && reuseCode.textView.attributedText.string == reuseSrc)
     }
 
     // MARK: - Inputs that change size or appearance still rebuild
 
-    @MainActor
     @Test
-    func `Changing a code block's content typesets again and shows the new code`() throws {
+    func `Code content, language, and code font changes rebuild and reserve updated heights`() throws {
         let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
+        let changedCode = Self.document.replacingOccurrences(of: "let first = 1", with: "let first = 1\nlet more = 2")
+        expectRebuild(label: label) { RenderProbe.show(changedCode, in: view) }
+        #expect(view.codeViews.map(\.content) == codeSources(changedCode) && RenderProbe.attachmentTexts(in: view.textLabelView.attributedText).contains("let first = 1\nlet more = 2\n"))
+        let first = try #require(view.firstCodeView)
+        #expect(RenderProbe.reservedHeight(for: first, in: view.textLabelView.attributedText) == first.intrinsicContentSize.height)
 
-        let changed = Self.document.replacingOccurrences(of: "let first = 1", with: "let first = 1\nlet more = 2")
-        RenderProbe.show(changed, in: view)
+        let (langView, langLabel) = countingView(Self.document)
+        expectRebuild(label: langLabel) { RenderProbe.show(Self.document.replacingOccurrences(of: "```swift", with: "```kotlin"), in: langView) }
+        let kotlin = try #require(langView.firstCodeView)
+        #expect(kotlin.language == "kotlin" && kotlin.content == "let first = 1")
+        let attachment = try #require(langView.textLabelView.attributedText.attributeRuns(for: .litextAttachment, as: ContextViewAttachment.self).first?.value)
+        #expect(attachment.appearance == .of(kotlin))
 
-        #expect(label.layoutsBuilt > layouts)
-        #expect(codeViews(in: view).map(\.content) == codeSources(changed))
-        #expect(RenderProbe.attachmentTexts(in: view.textLabelView.attributedText).contains("let first = 1\nlet more = 2\n"))
-        let first = try #require(codeViews(in: view).first)
-        #expect(reservedHeight(for: first, in: view.textLabelView.attributedText) == first.intrinsicContentSize.height)
+        let (fontView, fontLabel) = countingView(Self.document)
+        let heightBefore = try #require(fontView.firstCodeView).intrinsicContentSize.height
+        var theme = fontView.theme; theme.fonts.code = .monospacedSystemFont(ofSize: 30, weight: .regular)
+        expectRebuild(label: fontLabel) { fontView.theme = theme; RenderProbe.layout(fontView) }
+        let rebuilt = try #require(fontView.firstCodeView)
+        #expect(rebuilt.intrinsicContentSize.height > heightBefore && RenderProbe.reservedHeight(for: rebuilt, in: fontView.textLabelView.attributedText) == rebuilt.intrinsicContentSize.height)
+        #expect((rebuilt.textView.attributedText.attribute(.font, at: 0, effectiveRange: nil) as? PlatformFont)?.pointSize == 30 && rebuilt.content == "let first = 1")
     }
 
-    @MainActor
     @Test
-    func `Changing a code block's language typesets again and shows the new language`() throws {
+    func `Table cell, alignment, theme, and width changes rebuild or reflow cleanly`() throws {
         let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
-
-        let changed = Self.document.replacingOccurrences(of: "```swift", with: "```kotlin")
-        RenderProbe.show(changed, in: view)
-
-        #expect(label.layoutsBuilt > layouts)
-        let first = try #require(codeViews(in: view).first)
-        #expect(first.language == "kotlin")
-        #expect(first.content == "let first = 1")
-        let attachment = try #require(
-            view.textLabelView.attributedText.attribute(
-                .litextAttachment,
-                at: (view.textLabelView.attributedText.string as NSString)
-                    .range(of: TextLabel.Attachment.replacementText).location,
-                effectiveRange: nil,
-            ) as? ContextViewAttachment,
-        )
-        #expect(attachment.appearance == .of(first))
-    }
-
-    @MainActor
-    @Test
-    func `Changing the code font typesets again and reserves the new height`() throws {
-        let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
-        let first = try #require(codeViews(in: view).first)
-        let heightBefore = first.intrinsicContentSize.height
-
-        var theme = view.theme
-        theme.fonts.code = .monospacedSystemFont(ofSize: 30, weight: .regular)
-        view.theme = theme
-        RenderProbe.layout(view)
-
-        #expect(label.layoutsBuilt > layouts)
-        let rebuilt = try #require(codeViews(in: view).first)
-        #expect(rebuilt.intrinsicContentSize.height > heightBefore)
-        #expect(reservedHeight(for: rebuilt, in: view.textLabelView.attributedText) == rebuilt.intrinsicContentSize.height)
-        let font = rebuilt.textView.attributedText.attribute(.font, at: 0, effectiveRange: nil) as? PlatformFont
-        #expect(font?.pointSize == 30)
-        #expect(rebuilt.content == "let first = 1")
-    }
-
-    @MainActor
-    @Test
-    func `Changing the width reflows the cached code blocks and tables`() {
-        let (view, _) = countingView(Self.document, width: 480)
-        let narrowHeight = view.boundingSize(for: 240).height
-        RenderProbe.show(Self.document, in: view, width: 240)
-
-        for codeView in codeViews(in: view) {
-            #expect(abs(codeView.frame.width - 240) < 1)
-            #expect(reservedHeight(for: codeView, in: view.textLabelView.attributedText) == codeView.intrinsicContentSize.height)
-        }
-        for tableView in tableViews(in: view) {
-            #expect(abs(tableView.frame.width - 240) < 1)
-            #expect(reservedHeight(for: tableView, in: view.textLabelView.attributedText) == tableView.intrinsicContentHeight)
-        }
-        #expect(view.frame.height == narrowHeight)
-
-        let fresh = RenderProbe.view(Self.document, width: 240)
-        RenderProbe.show(Self.document, in: fresh, width: 240)
-        #expect(view.boundingSize(for: 240).height == fresh.boundingSize(for: 240).height)
-        #expect(codeViews(in: view).map(\.frame) == codeViews(in: fresh).map(\.frame))
-        #expect(tableViews(in: view).map(\.frame) == tableViews(in: fresh).map(\.frame))
-    }
-
-    @MainActor
-    @Test
-    func `Changing a table cell typesets again and shows the new cell`() throws {
-        let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
-
-        let changed = Self.document.replacingOccurrences(of: "| beta | 2 |", with: "| beta | 2 |\n| gamma | 3 |")
-        RenderProbe.show(changed, in: view)
-
-        #expect(label.layoutsBuilt > layouts)
-        let table = try #require(tableViews(in: view).first)
+        expectRebuild(label: label) { RenderProbe.show(Self.document.replacingOccurrences(of: "| beta | 2 |", with: "| beta | 2 |\n| gamma | 3 |"), in: view) }
+        let table = try #require(view.firstTableView)
         #expect(table.contents.map { $0.map(\.string) } == [["Name", "Value"], ["alpha", "1"], ["beta", "2"], ["gamma", "3"]])
-        #expect(RenderProbe.attachmentTexts(in: view.textLabelView.attributedText)
-            .contains("Name\tValue\nalpha\t1\nbeta\t2\ngamma\t3\n"))
-        #expect(reservedHeight(for: table, in: view.textLabelView.attributedText) == table.intrinsicContentHeight)
+        #expect(RenderProbe.attachmentTexts(in: view.textLabelView.attributedText).contains("Name\tValue\nalpha\t1\nbeta\t2\ngamma\t3\n"))
+        #expect(RenderProbe.reservedHeight(for: table, in: view.textLabelView.attributedText) == table.intrinsicContentHeight)
+
+        let (alignView, alignLabel) = countingView(Self.document)
+        expectRebuild(label: alignLabel) { RenderProbe.show(Self.document.replacingOccurrences(of: "| :-- | --: |", with: "| :-: | :-- |"), in: alignView) }
+        let aligned = try #require(alignView.firstTableView)
+        #expect(aligned.columnAlignments == [.center, .left] && aligned.contents.map { $0.map(\.string) } == [["Name", "Value"], ["alpha", "1"], ["beta", "2"]])
+
+        let (themeView, themeLabel) = countingView(Self.document)
+        let heightBefore = try #require(themeView.firstTableView).intrinsicContentHeight
+        var theme = themeView.theme; theme.fonts.body = .systemFont(ofSize: 34)
+        expectRebuild(label: themeLabel) { themeView.theme = theme; RenderProbe.layout(themeView) }
+        let themed = try #require(themeView.firstTableView)
+        #expect(themed.theme == theme && themed.intrinsicContentHeight > heightBefore && RenderProbe.reservedHeight(for: themed, in: themeView.textLabelView.attributedText) == themed.intrinsicContentHeight)
+
+        let (widthView, _) = countingView(Self.document, width: 480), narrowHeight = widthView.boundingSize(for: 240).height
+        RenderProbe.show(Self.document, in: widthView, width: 240)
+        for c in widthView.codeViews { #expect(abs(c.frame.width - 240) < 1 && RenderProbe.reservedHeight(for: c, in: widthView.textLabelView.attributedText) == c.intrinsicContentSize.height) }
+        for t in widthView.tableViews { #expect(abs(t.frame.width - 240) < 1 && RenderProbe.reservedHeight(for: t, in: widthView.textLabelView.attributedText) == t.intrinsicContentHeight) }
+        #expect(widthView.frame.height == narrowHeight)
+        let fresh = RenderProbe.view(Self.document, width: 240); RenderProbe.show(Self.document, in: fresh, width: 240)
+        #expect(widthView.boundingSize(for: 240).height == fresh.boundingSize(for: 240).height && widthView.codeViews.map(\.frame) == fresh.codeViews.map(\.frame) && widthView.tableViews.map(\.frame) == fresh.tableViews.map(\.frame))
     }
 
-    @MainActor
+    // MARK: - Identity, streaming & value equality
+
     @Test
-    func `Changing a table's alignment typesets again and aligns the cells`() throws {
-        let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
-
-        let changed = Self.document.replacingOccurrences(of: "| :-- | --: |", with: "| :-: | :-- |")
-        RenderProbe.show(changed, in: view)
-
-        #expect(label.layoutsBuilt > layouts)
-        let table = try #require(tableViews(in: view).first)
-        #expect(table.columnAlignments == [.center, .left])
-        #expect(table.contents.map { $0.map(\.string) } == [["Name", "Value"], ["alpha", "1"], ["beta", "2"]])
-    }
-
-    @MainActor
-    @Test
-    func `Changing the table theme typesets again`() throws {
-        let (view, label) = countingView(Self.document)
-        let layouts = label.layoutsBuilt
-        let table = try #require(tableViews(in: view).first)
-        let heightBefore = table.intrinsicContentHeight
-
-        var theme = view.theme
-        theme.fonts.body = .systemFont(ofSize: 34)
-        view.theme = theme
-        RenderProbe.layout(view)
-
-        #expect(label.layoutsBuilt > layouts)
-        let rebuilt = try #require(tableViews(in: view).first)
-        #expect(rebuilt.theme == theme)
-        #expect(rebuilt.intrinsicContentHeight > heightBefore)
-        #expect(reservedHeight(for: rebuilt, in: view.textLabelView.attributedText) == rebuilt.intrinsicContentHeight)
-    }
-
-    // MARK: - Identity
-
-    @MainActor
-    @Test
-    func `Two identical code blocks and tables never share a view`() {
-        let block = "```swift\nlet same = 1\n```"
-        let table = "| A | B |\n| - | - |\n| 1 | 2 |"
+    func `Identical blocks never share views, external mutations invalidate cache, and shared providers isolate views`() throws {
+        let block = "```swift\nlet same = 1\n```", table = "| A | B |\n| - | - |\n| 1 | 2 |"
         let markdown = [block, table, block, table].joined(separator: "\n\n")
         let (view, _) = countingView(markdown)
-
-        func check(_ markdown: String) {
-            let codes = codeViews(in: view)
-            let tables = tableViews(in: view)
-            #expect(Set(codes.map(ObjectIdentifier.init)).count == codes.count)
-            #expect(Set(tables.map(ObjectIdentifier.init)).count == tables.count)
-            #expect(codes.map(\.content) == codeSources(markdown))
-            #expect(placedCodeViews(in: view.textLabelView.attributedText).map(ObjectIdentifier.init)
-                == codes.map(ObjectIdentifier.init))
-            let visible = view.subviews.compactMap { $0 as? CodeView }.filter { !$0.isHidden }
-            #expect(visible.count == codes.count)
-            let frames = codes.map(\.frame)
-            #expect(Set(frames.map(\.minY)).count == frames.count)
+        func check(_ md: String) {
+            let codes = view.codeViews, tables = view.tableViews
+            #expect(Set(codes.map(ObjectIdentifier.init)).count == codes.count && Set(tables.map(ObjectIdentifier.init)).count == tables.count)
+            #expect(codes.map(\.content) == codeSources(md) && placedCodeViews(in: view.textLabelView.attributedText).map(ObjectIdentifier.init) == codes.map(ObjectIdentifier.init))
+            #expect(view.subviews.compactMap { $0 as? CodeView }.filter { !$0.isHidden }.count == codes.count && Set(codes.map(\.frame.minY)).count == codes.count)
         }
-
         check(markdown)
-        for _ in 0 ..< 3 {
-            RenderProbe.show(markdown, in: view)
-            check(markdown)
-        }
-        // Shift every position by putting a third copy in front.
+        for _ in 0 ..< 3 { RenderProbe.show(markdown, in: view); check(markdown) }
         let shifted = block + "\n\n" + markdown
-        RenderProbe.show(shifted, in: view)
-        check(shifted)
-        RenderProbe.show(markdown, in: view)
-        check(markdown)
-    }
+        RenderProbe.show(shifted, in: view); check(shifted); RenderProbe.show(markdown, in: view); check(markdown)
 
-    @MainActor
-    @Test
-    func `A cached view changed behind the builder's back is rebuilt, not trusted`() throws {
-        let (view, _) = countingView(Self.document)
-        let first = try #require(codeViews(in: view).first)
-        first.setContent("something else entirely\nover two lines", highlightMap: nil)
+        let (mutatedView, _) = countingView(Self.document)
+        try #require(mutatedView.firstCodeView).setContent("something else entirely\nover two lines", highlightMap: nil)
+        RenderProbe.show(Self.document, in: mutatedView)
+        let rebuilt = try #require(mutatedView.firstCodeView)
+        #expect(mutatedView.codeViews.map(\.content) == codeSources(Self.document) && RenderProbe.reservedHeight(for: rebuilt, in: mutatedView.textLabelView.attributedText) == rebuilt.intrinsicContentSize.height)
 
-        RenderProbe.show(Self.document, in: view)
-
-        #expect(codeViews(in: view).map(\.content) == codeSources(Self.document))
-        let rebuilt = try #require(codeViews(in: view).first)
-        #expect(reservedHeight(for: rebuilt, in: view.textLabelView.attributedText) == rebuilt.intrinsicContentSize.height)
-    }
-
-    @MainActor
-    @Test
-    func `Two views sharing one provider never hand each other's views out`() {
         let provider = ReusableViewProvider()
-        let left = MarkdownTextView(viewProvider: provider)
-        let right = MarkdownTextView(viewProvider: provider)
-        let leftDocument = "```swift\nlet left = 1\n```\n\n| L |\n| - |\n| l |"
-        let rightDocument = "```swift\nlet right = 2\n```\n\n| R |\n| - |\n| r |"
-        for _ in 0 ..< 3 {
-            RenderProbe.show(leftDocument, in: left)
-            RenderProbe.show(rightDocument, in: right)
-        }
-        let leftViews = Set(left.contextViews.map(ObjectIdentifier.init))
-        let rightViews = Set(right.contextViews.map(ObjectIdentifier.init))
-        #expect(leftViews.isDisjoint(with: rightViews))
-        #expect(codeViews(in: left).map(\.content) == ["let left = 1"])
-        #expect(codeViews(in: right).map(\.content) == ["let right = 2"])
-        #expect(tableViews(in: left).first?.contents.map { $0.map(\.string) } == [["L"], ["l"]])
-        #expect(tableViews(in: right).first?.contents.map { $0.map(\.string) } == [["R"], ["r"]])
+        let left = MarkdownTextView(viewProvider: provider), right = MarkdownTextView(viewProvider: provider)
+        let leftDoc = "```swift\nlet left = 1\n```\n\n| L |\n| - |\n| l |", rightDoc = "```swift\nlet right = 2\n```\n\n| R |\n| - |\n| r |"
+        for _ in 0 ..< 3 { RenderProbe.show(leftDoc, in: left); RenderProbe.show(rightDoc, in: right) }
+        #expect(Set(left.contextViews.map(ObjectIdentifier.init)).isDisjoint(with: Set(right.contextViews.map(ObjectIdentifier.init))))
+        #expect(left.codeViews.map(\.content) == ["let left = 1"] && right.codeViews.map(\.content) == ["let right = 2"])
+        #expect(left.firstTableView?.contents.map { $0.map(\.string) } == [["L"], ["l"]] && right.firstTableView?.contents.map { $0.map(\.string) } == [["R"], ["r"]])
     }
 
-    // MARK: - Streaming
-
-    @MainActor
     @Test
     func `Streaming into the last code block shows the right code at every step`() {
-        let final = """
-        Some text.
-
-        ```swift
-        let settled = "unchanged while the next block streams"
-        ```
-
-        | K | V |
-        | - | - |
-        | a | 1 |
-
-        ```swift
-        func streamed() {
-            print("arriving token by token")
-        }
-        ```
-
-        Done.
-        """
+        let final = "Some text.\n\n```swift\nlet settled = \"unchanged while the next block streams\"\n```\n\n| K | V |\n| - | - |\n| a | 1 |\n\n```swift\nfunc streamed() {\n    print(\"arriving token by token\")\n}\n```\n\nDone."
         let view = MarkdownTextView()
-        let characters = Array(final)
         var settled: CodeView?
-        for cursor in 1 ... characters.count {
-            let prefix = String(characters[0 ..< cursor])
+        for (cursor, prefix) in RenderProbe.prefixes(of: final, step: 1).enumerated() {
             RenderProbe.show(prefix, in: view)
-            let codes = codeViews(in: view)
-            #expect(codes.map(\.content) == codeSources(prefix), "at \(cursor)")
-            #expect(placedCodeViews(in: view.textLabelView.attributedText).map(ObjectIdentifier.init)
-                == codes.map(ObjectIdentifier.init), "at \(cursor)")
-            #expect(Set(codes.map(ObjectIdentifier.init)).count == codes.count, "at \(cursor)")
-            // Once the first block is closed its view stays put.
-            if codes.count >= 2 {
-                if let settled {
-                    #expect(codes[0] === settled, "at \(cursor)")
-                }
-                settled = codes[0]
-            }
-            for codeView in codes {
-                #expect(
-                    reservedHeight(for: codeView, in: view.textLabelView.attributedText)
-                        == codeView.intrinsicContentSize.height,
-                    "at \(cursor)",
-                )
-            }
+            let codes = view.codeViews
+            #expect(codes.map(\.content) == codeSources(prefix) && placedCodeViews(in: view.textLabelView.attributedText).map(ObjectIdentifier.init) == codes.map(ObjectIdentifier.init) && Set(codes.map(ObjectIdentifier.init)).count == codes.count, "at \(cursor)")
+            if codes.count >= 2 { if let settled { #expect(codes[0] === settled, "at \(cursor)") }; settled = codes[0] }
+            for codeView in codes { #expect(RenderProbe.reservedHeight(for: codeView, in: view.textLabelView.attributedText) == codeView.intrinsicContentSize.height, "at \(cursor)") }
         }
         RenderProbe.show(final, in: view)
-
-        let oneShot = RenderProbe.view(final)
-        RenderProbe.show(final, in: oneShot)
-        let streamedDigest = RenderProbe.digest(view.textLabelView.attributedText)
-        let oneShotDigest = RenderProbe.digest(oneShot.textLabelView.attributedText)
-        #expect(streamedDigest == oneShotDigest, "\(RenderProbe.firstDifference(streamedDigest, oneShotDigest))")
-        #expect(copiedText(view) == copiedText(oneShot))
-        #expect(view.boundingSize(for: 480).height == oneShot.boundingSize(for: 480).height)
+        let oneShot = RenderProbe.view(final); RenderProbe.show(final, in: oneShot)
+        RenderProbe.expectEqualDigest(view.textLabelView.attributedText, oneShot.textLabelView.attributedText)
+        #expect(view.copiedText() == oneShot.copiedText() && view.boundingSize(for: 480).height == oneShot.boundingSize(for: 480).height)
     }
 
-    // MARK: - Value equality
-
-    @MainActor
     @Test
     func `Attachments compare equal exactly when everything they show matches`() {
         let theme = MarkdownTheme.default
-        func make(
-            _ language: String = "swift",
-            _ content: String = "let a = 1",
-            theme: MarkdownTheme = theme,
-            size: CGSize = .init(width: 100, height: 40),
-        ) -> ContextViewAttachment {
-            .init(
-                representation: .init(string: content + "\n"),
-                appearance: .init(kind: .code(language: language, content: content), theme: theme, size: size),
-            )
+        func makeCode(_ lang: String = "swift", _ code: String = "let a = 1", theme: MarkdownTheme = theme, size: CGSize = CGSize(width: 100, height: 40)) -> ContextViewAttachment {
+            .init(representation: .init(string: code + "\n"), appearance: .init(kind: .code(language: lang, content: code), theme: theme, size: size))
         }
-        var otherTheme = theme
-        otherTheme.fonts.code = .monospacedSystemFont(ofSize: 22, weight: .regular)
-
-        #expect(make() == make())
-        #expect(NSAttributedString(string: "x", attributes: [.litextAttachment: make()])
-            .isEqual(to: NSAttributedString(string: "x", attributes: [.litextAttachment: make()])))
-        #expect(make() != make("python"))
-        #expect(make() != make("swift", "let a = 2"))
-        #expect(make() != make(theme: otherTheme))
-        #expect(make() != make(size: .init(width: 100, height: 41)))
-        #expect(make() != make(size: .init(width: 101, height: 40)))
-
-        let cells = [[NSAttributedString(string: "a")]]
-        let table = ContextViewAttachment(
-            representation: .init(string: "a\n"),
-            appearance: .init(kind: .table(cells: cells, columnAlignments: [.left]), theme: theme, size: .init(width: 10, height: 10)),
-        )
-        let realigned = ContextViewAttachment(
-            representation: .init(string: "a\n"),
-            appearance: .init(kind: .table(cells: cells, columnAlignments: [.right]), theme: theme, size: .init(width: 10, height: 10)),
-        )
-        let edited = ContextViewAttachment(
-            representation: .init(string: "b\n"),
-            appearance: .init(
-                kind: .table(cells: [[NSAttributedString(string: "b")]], columnAlignments: [.left]),
-                theme: theme,
-                size: .init(width: 10, height: 10),
-            ),
-        )
-        #expect(table != realigned)
-        #expect(table != edited)
-        #expect(table != make())
+        func makeTable(_ cell: String = "a", alignment: RawTableColumnAlignment = .left) -> ContextViewAttachment {
+            .init(representation: .init(string: cell + "\n"), appearance: .init(kind: .table(cells: [[NSAttributedString(string: cell)]], columnAlignments: [alignment]), theme: theme, size: CGSize(width: 10, height: 10)))
+        }
+        var otherTheme = theme; otherTheme.fonts.code = .monospacedSystemFont(ofSize: 22, weight: .regular)
+        #expect(makeCode() == makeCode() && NSAttributedString(string: "x", attributes: [.litextAttachment: makeCode()]).isEqual(to: NSAttributedString(string: "x", attributes: [.litextAttachment: makeCode()])))
+        #expect(makeCode() != makeCode("python") && makeCode() != makeCode("swift", "let a = 2") && makeCode() != makeCode(theme: otherTheme))
+        #expect(makeCode() != makeCode(size: CGSize(width: 100, height: 41)) && makeCode() != makeCode(size: CGSize(width: 101, height: 40)))
+        #expect(makeTable() != makeTable(alignment: .right) && makeTable() != makeTable("b") && makeTable() != makeCode())
     }
 }
