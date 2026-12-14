@@ -2,6 +2,7 @@ import Foundation
 import Litext
 import MarkdownParser
 @testable import MarkdownView
+import SwiftUI
 import Testing
 
 #if canImport(UIKit)
@@ -10,8 +11,9 @@ import Testing
     import AppKit
 #endif
 
+@MainActor
 struct MarkdownPerformanceOptimizationTests {
-    private static let richChatMarkdown = """
+    private nonisolated static let richChatMarkdown = """
     排查记录：在 **iPhone 16 Pro** 上验证 `MarkdownTextView` 与 [布局路径](https://example.com/layout)。
 
     - **中文加粗**：列表第一项带 `inlineCode()`
@@ -21,13 +23,11 @@ struct MarkdownPerformanceOptimizationTests {
     > **引用块**：确保 CJK 与 English 混排换行和左侧竖条保持一致。
     """
 
-    private static let mixedContextMarkdown = """
+    private nonisolated static let mixedContextMarkdown = """
     前置中文段落，包含 **加粗** 与 `swift test`。
 
     ```swift
-    func greet(_ name: String) -> String {
-        "Hello, \\(name)!"
-    }
+    func greet(_ name: String) -> String { "Hello, \\(name)!" }
     ```
 
     | 阶段 | 状态 |
@@ -38,14 +38,12 @@ struct MarkdownPerformanceOptimizationTests {
     > 结尾引用说明。
     """
 
-    private static let allMorphologiesPureMarkdown = """
+    private nonisolated static let allMorphologiesPureMarkdown = """
     # 中文标题 Heading One
 
     纯文本包含 **中文粗体**、*中文斜体*、~~中文删除线~~、`inlineCode()`、[链接](https://example.com/docs) 与 ![配图](https://example.com/图片.png) 以及 ![icon](https://example.com/a.png)。
 
-    多语种混排：日本語かな、한국어、العربية、Emoji 🚀。
-
-    内联公式 $E = mc^2$ 与 \\(\\alpha + \\beta\\)，以及块级公式：
+    多语种混排：日本語かな、한국어、العربية、Emoji 🚀。内联公式 $E = mc^2$ 与 \\(\\alpha + \\beta\\)：
 
     $$
     a^2 + b^2 = c^2
@@ -76,15 +74,13 @@ struct MarkdownPerformanceOptimizationTests {
     > 重复引用内容
     """
 
-    private static let allMorphologiesMixedMarkdown = allMorphologiesPureMarkdown + """
+    private nonisolated static let allMorphologiesMixedMarkdown = allMorphologiesPureMarkdown + """
 
 
     ---
 
     ```swift
-    func square(_ x: Int) -> Int {
-        x * x
-    }
+    func square(_ x: Int) -> Int { x * x }
     ```
 
     ```
@@ -99,856 +95,430 @@ struct MarkdownPerformanceOptimizationTests {
     结尾段落 with **bold** and `tail`.
     """
 
+    private func renderAndLayout(_ content: MarkdownContent, theme: MarkdownTheme = .default, width: CGFloat) -> (MarkdownTextView, CGSize) {
+        let view = MarkdownTextView()
+        view.setContentImmediately(content, theme: theme)
+        let size = view.boundingSize(for: width)
+        view.frame = CGRect(origin: .zero, size: size)
+        RenderProbe.layout(view)
+        return (view, size)
+    }
+
     // MARK: - Deferred Layout
 
-    @MainActor
     @Test
     func `defersLayoutDuringContentUpdate skips synchronous layout during set and reset`() {
         let view = LayoutCountingMarkdownView()
         view.defersLayoutDuringContentUpdate = true
         view.frame = CGRect(x: 0, y: 0, width: 320, height: 220)
         RenderProbe.layout(view)
+        let baseline = view.layoutPassCount
 
-        let baselineCount = view.layoutPassCount
-        let proseContent = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        let mixedContent = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-        var altTheme = MarkdownTheme.default
-        altTheme.scaleFont(by: .large)
+        let prose = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
+        let mixed = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
+        var altTheme = MarkdownTheme.default; altTheme.scaleFont(by: .large)
 
-        view.setContentImmediately(proseContent, theme: .default)
-        view.setContentImmediately(mixedContent, theme: .default)
+        view.setContentImmediately(prose, theme: .default)
+        view.setContentImmediately(mixed, theme: .default)
         view.theme = altTheme
-        view.setContent(proseContent)
+        view.setContent(prose)
         view.reset()
 
-        #expect(view.layoutPassCount == baselineCount)
-        #expect(view.contextViews.isEmpty)
-        #expect(view.blockquoteBars.isEmpty)
-        #expect(view.renderedHighlightKeys.isEmpty)
+        #expect(view.layoutPassCount == baseline && view.contextViews.isEmpty && view.blockquoteBars.isEmpty && view.renderedHighlightKeys.isEmpty)
     }
 
-    @MainActor
-    @Test
-    func `Deferred layout from zero bounds renders non-empty content on first real layout without looping`() {
+    @Test(arguments: [CGRect.zero, CGRect(x: 0, y: 0, width: 120, height: 60)])
+    func `Deferred layout places code, table, and blockquote bars accurately once laid out without looping`(initialFrame: CGRect) {
         let width: CGFloat = 340
         let content = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
+        let (reference, expectedSize) = renderAndLayout(content, width: width)
 
         let view = LayoutCountingMarkdownView()
         view.defersLayoutDuringContentUpdate = true
-        #expect(view.bounds == .zero)
+        view.frame = initialFrame
+        if initialFrame != .zero { RenderProbe.layout(view) }
+        let beforeCount = view.layoutPassCount
 
         view.setContentImmediately(content, theme: .default)
-        #expect(view.layoutPassCount == 0)
+        #expect(view.layoutPassCount == beforeCount)
 
         let measured = view.boundingSize(for: width)
-        #expect(measured.width > 0)
-        #expect(measured.height > 0)
+        #expect(measured == expectedSize && measured.width > 0 && measured.height > 0)
 
         view.frame = CGRect(origin: .zero, size: measured)
-        // Rely strictly on layout invalidation recorded during `use(_:)`, without manually calling `markNeedsLayout()`.
-        flushLayoutIfNeeded(view)
+        view.flushLayout() // relies on invalidation recorded during use(_:) without marking dirty again
 
-        #expect(view.layoutPassCount == 1)
-        #expect(view.textLabelView.frame == view.bounds)
-        #expect(view.textLabelView.attributedText.length > 0)
-        #expect(view.contextViews.count == 2)
-        #expect(view.contextViews.allSatisfy { $0.superview === view && !$0.isHidden && $0.frame.height > 0 && $0.frame.width > 0 })
-        #expect(view.blockquoteBars.count == 1)
-        #expect(view.blockquoteBars.allSatisfy { $0.superview === view && !$0.isHidden && $0.frame.height > 0 })
-
-        // Calling layout again immediately must be a no-op (guards against layout feedback loops / 0x8BADF00D).
-        flushLayoutIfNeeded(view)
-        #expect(view.layoutPassCount == 1)
+        #expect(view.layoutPassCount == beforeCount + 1)
+        #expect(view.textLabelView.frame == view.bounds && view.textLabelView.attributedText.length > 0)
+        #expect(view.contextViews.count == reference.contextViews.count && view.blockquoteBars.count == reference.blockquoteBars.count)
+        for (lhs, rhs) in zip(view.contextViews, reference.contextViews) {
+            #expect(lhs.superview === view && !lhs.isHidden && lhs.frame.width > 0 && lhs.frame.height > 0)
+            #expect(abs(lhs.frame.minY - rhs.frame.minY) <= 1.0 && abs(lhs.frame.height - rhs.frame.height) <= 1.0)
+        }
+        for (lhs, rhs) in zip(view.blockquoteBars, reference.blockquoteBars) {
+            #expect(lhs.superview === view && !lhs.isHidden && abs(lhs.frame.minY - rhs.frame.minY) <= 1.0 && abs(lhs.frame.height - rhs.frame.height) <= 1.0)
+        }
+        view.flushLayout()
+        #expect(view.layoutPassCount == beforeCount + 1)
     }
 
-    @MainActor
     @Test
-    func `Deferred layout on recycled cell with unchanged frame still lays out once when flushed`() {
+    func `Deferred layout on recycled cell lays out once, while default layout runs sync for context views and skips pure prose`() {
         let first = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-        let second = RenderProbe.content("""
-        更新后的开头段落。
-
-        > 新的引用说明。
-
-        ```swift
-        let updated = true
-        ```
-        """, locale: .init(identifier: "zh-Hans"))
-
-        let view = LayoutCountingMarkdownView()
-        view.defersLayoutDuringContentUpdate = true
-        let fixedFrame = CGRect(x: 0, y: 0, width: 340, height: 500)
-        view.frame = fixedFrame
-        view.setContentImmediately(first, theme: .default)
-        flushLayoutIfNeeded(view)
-        let afterFirstLayout = view.layoutPassCount
-        #expect(afterFirstLayout >= 1)
-        #expect(view.contextViews.count == 2)
-
-        // Frame stays identical while content changes.
-        view.setContentImmediately(second, theme: .default)
-        #expect(view.layoutPassCount == afterFirstLayout)
-        #expect(view.contextViews.count == 1)
-
-        // `markLayoutAndDisplayDirty()` must trigger exactly one layout pass even without frame changes.
-        flushLayoutIfNeeded(view)
-        #expect(view.layoutPassCount == afterFirstLayout + 1)
-        #expect(view.contextViews.allSatisfy { $0.superview === view && !$0.isHidden && $0.frame.height > 0 })
-        #expect(view.blockquoteBars.count == 1)
-
-        flushLayoutIfNeeded(view)
-        #expect(view.layoutPassCount == afterFirstLayout + 1)
-    }
-
-    @MainActor
-    @Test
-    func `defersLayoutDuringContentUpdate false preserves synchronous layout for code and table blocks`() {
-        let view = LayoutCountingMarkdownView()
-        #expect(!view.defersLayoutDuringContentUpdate)
-        let content = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-        let size = CGSize(width: 340, height: 520)
-        view.frame = CGRect(origin: .zero, size: size)
-        RenderProbe.layout(view)
-        let baselineCount = view.layoutPassCount
-
-        view.setContentImmediately(content, theme: .default)
-
-        // Default `false` triggers synchronous layout immediately for documents with context views.
-        #expect(view.layoutPassCount == baselineCount + 1)
-        #expect(view.contextViews.count == 2)
-        #expect(view.contextViews.allSatisfy { $0.superview === view && !$0.isHidden && $0.frame.height > 0 })
-    }
-
-    @MainActor
-    @Test
-    func `Deferred layout places code, table, and blockquote bars accurately once laid out`() {
-        let width: CGFloat = 340
-        let content = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-
-        let reference = MarkdownTextView()
-        reference.setContentImmediately(content, theme: .default)
-        let expectedSize = reference.boundingSize(for: width)
-        reference.frame = CGRect(origin: .zero, size: expectedSize)
-        RenderProbe.layout(reference)
+        let second = RenderProbe.content("更新后的开头段落。\n\n> 新的引用说明。\n\n```swift\nlet updated = true\n```", locale: .init(identifier: "zh-Hans"))
 
         let deferred = LayoutCountingMarkdownView()
         deferred.defersLayoutDuringContentUpdate = true
-        deferred.frame = CGRect(x: 0, y: 0, width: 120, height: 60)
-        RenderProbe.layout(deferred)
-        let beforeCount = deferred.layoutPassCount
+        deferred.frame = CGRect(x: 0, y: 0, width: 340, height: 500)
+        deferred.setContentImmediately(first, theme: .default); deferred.flushLayout()
+        let afterFirst = deferred.layoutPassCount
+        #expect(afterFirst >= 1 && deferred.contextViews.count == 2)
 
-        deferred.setContentImmediately(content, theme: .default)
-        #expect(deferred.layoutPassCount == beforeCount)
+        deferred.setContentImmediately(second, theme: .default)
+        #expect(deferred.layoutPassCount == afterFirst && deferred.contextViews.count == 1)
+        deferred.flushLayout()
+        #expect(deferred.layoutPassCount == afterFirst + 1 && deferred.blockquoteBars.count == 1)
+        #expect(deferred.contextViews.allSatisfy { $0.superview === deferred && !$0.isHidden && $0.frame.height > 0 })
+        deferred.flushLayout()
+        #expect(deferred.layoutPassCount == afterFirst + 1)
 
-        let actualSize = deferred.boundingSize(for: width)
-        #expect(actualSize == expectedSize)
-        deferred.frame = CGRect(origin: .zero, size: actualSize)
-        RenderProbe.layout(deferred)
+        let sync = LayoutCountingMarkdownView()
+        #expect(!sync.defersLayoutDuringContentUpdate)
+        sync.frame = CGRect(x: 0, y: 0, width: 340, height: 520)
+        RenderProbe.layout(sync)
+        let baseline = sync.layoutPassCount
+        sync.setContentImmediately(RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans")), theme: .default)
+        #expect(sync.layoutPassCount == baseline)
+        sync.frame = CGRect(x: 0, y: 0, width: 340, height: sync.boundingSize(for: 340).height)
+        RenderProbe.layout(sync)
+        #expect(sync.blockquoteBars.count == 1)
 
-        #expect(deferred.layoutPassCount == beforeCount + 1)
-        #expect(deferred.contextViews.count == reference.contextViews.count)
-        #expect(deferred.blockquoteBars.count == reference.blockquoteBars.count)
-        for (lhs, rhs) in zip(deferred.contextViews, reference.contextViews) {
-            #expect(lhs.superview === deferred)
-            #expect(!lhs.isHidden)
-            #expect(abs(lhs.frame.minY - rhs.frame.minY) <= 1.0)
-            #expect(abs(lhs.frame.height - rhs.frame.height) <= 1.0)
-        }
-        for (lhs, rhs) in zip(deferred.blockquoteBars, reference.blockquoteBars) {
-            #expect(abs(lhs.frame.minY - rhs.frame.minY) <= 1.0)
-            #expect(abs(lhs.frame.height - rhs.frame.height) <= 1.0)
-        }
+        let beforeMixed = sync.layoutPassCount
+        sync.setContentImmediately(first, theme: .default)
+        #expect(sync.layoutPassCount == beforeMixed + 1 && sync.contextViews.count == 2)
+        #expect(sync.contextViews.allSatisfy { $0.superview === sync && !$0.isHidden && $0.frame.height > 0 })
     }
 
-    @MainActor
+    // MARK: - Single-build theme + content
+
     @Test
-    func `Pure prose, list, and blockquote updates skip synchronous layout by default`() {
-        let view = LayoutCountingMarkdownView()
-        view.frame = CGRect(x: 0, y: 0, width: 320, height: 180)
-        RenderProbe.layout(view)
+    func `Theme and content update in a single build across MarkdownTextView, Coordinator, and SwiftUI`() async throws {
+        var altTheme = MarkdownTheme.default; altTheme.align(to: 24); altTheme.colors.body = .systemBlue
+        let first = RenderProbe.content("First message body."), second = RenderProbe.content("Second message body.")
 
-        let baselineCount = view.layoutPassCount
-        let content = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        view.setContentImmediately(content, theme: .default)
+        let combined = ApplyCountingMarkdownView()
+        combined.setContentImmediately(first, theme: .default)
+        let beforeCombined = combined.applyDocumentCount
+        combined.setContentImmediately(second, theme: altTheme)
+        #expect(combined.applyDocumentCount == beforeCombined + 1)
 
-        #expect(view.layoutPassCount == baselineCount)
+        let separate = ApplyCountingMarkdownView()
+        separate.setContentImmediately(first, theme: .default)
+        let beforeSeparate = separate.applyDocumentCount
+        separate.theme = altTheme; separate.setContentImmediately(second)
+        #expect(separate.applyDocumentCount == beforeSeparate + 2)
 
-        let height = view.boundingSize(for: 320).height
-        view.frame = CGRect(x: 0, y: 0, width: 320, height: height)
-        RenderProbe.layout(view)
-        #expect(view.blockquoteBars.count == 1)
+        let coordView = ApplyCountingMarkdownView(), coordinator = MarkdownViewCoordinator()
+        coordinator.setTextThrottled("First", theme: .default, on: coordView)
+        #expect(coordView.applyDocumentCount == 1)
+        try await Task.sleep(for: .milliseconds(70))
+        coordinator.setTextThrottled("Second", theme: altTheme, on: coordView)
+        #expect(coordView.applyDocumentCount == 2)
+
+        let s1 = RenderProbe.content("SwiftUI initial content."), s2 = RenderProbe.content("SwiftUI updated content.")
+        let hosted = RenderProbe.hostInWindow(MarkdownView(s1, theme: .default), size: CGSize(width: 360, height: 400))
+        defer { hosted.close() }
+        let hostedView = try #require(hosted.rootPlatformView.firstDescendant(of: MarkdownTextView.self))
+        hosted.rootView = MarkdownView(s2, theme: altTheme)
+        hosted.rootPlatformView.markNeedsLayout(); hosted.layout()
+
+        let key = MarkdownTextView.defaultInlineDecorationCacheKey
+        #expect(hostedView.content === s2 && hostedView.theme == altTheme)
+        #expect(s1.cachedRender(theme: altTheme, decorationKey: key) == nil && s2.cachedRender(theme: .default, decorationKey: key) == nil && s2.cachedRender(theme: altTheme, decorationKey: key) != nil)
     }
 
     // MARK: - Render Cache Sharing & Invalidation
 
-    @MainActor
     @Test
-    func `Cached document render matches cold build across sizing twin and visible view`() {
+    func `Cached document render shares across views, separates themes, and isolates identical blockquotes`() {
         let content = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        let coldContent = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
+        let cold = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
 
-        let twin = MarkdownTextView()
-        twin.setContentImmediately(content, theme: .default)
+        let twin = MarkdownTextView(); twin.setContentImmediately(content, theme: .default)
         let twinSize = twin.boundingSize(for: 300)
+        let visible = MarkdownTextView(); visible.setContentImmediately(content, theme: .default)
+        #expect(visible.boundingSize(for: 300) == twinSize)
 
-        let visible = MarkdownTextView()
+        let coldView = MarkdownTextView(); coldView.setContentImmediately(cold, theme: .default)
+        RenderProbe.expectEqualDigest(visible.textLabelView.attributedText, coldView.textLabelView.attributedText)
+
+        var altTheme = MarkdownTheme.default; altTheme.fonts.body = .systemFont(ofSize: 22); altTheme.colors.body = .systemBlue
+        let defaultDigest = RenderProbe.digest(visible.textLabelView.attributedText)
+        visible.setContentImmediately(content, theme: altTheme)
+        #expect(visible.boundingSize(for: 300).height > twinSize.height && RenderProbe.digest(visible.textLabelView.attributedText) != defaultDigest)
         visible.setContentImmediately(content, theme: .default)
-        let visibleSize = visible.boundingSize(for: 300)
+        #expect(RenderProbe.digest(visible.textLabelView.attributedText) == defaultDigest)
 
-        let coldView = MarkdownTextView()
-        coldView.setContentImmediately(coldContent, theme: .default)
-
-        #expect(twinSize == visibleSize)
-        #expect(
-            RenderProbe.digest(visible.textLabelView.attributedText)
-                == RenderProbe.digest(coldView.textLabelView.attributedText),
-        )
+        let quotes = RenderProbe.content("> 相同引用 identical quote\n\n中间段落\n\n> 相同引用 identical quote", locale: .init(identifier: "zh-Hans"))
+        let q1 = MarkdownTextView(); q1.setContentImmediately(quotes, theme: .default)
+        let (q2, _) = renderAndLayout(quotes, width: 320)
+        #expect(q2.blockquoteBars.count == 2 && q2.blockquoteBars[0].frame.maxY <= q2.blockquoteBars[1].frame.minY)
     }
 
-    @MainActor
     @Test
-    func `Cached document render stays separated per theme`() {
-        let content = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        let defaultTheme = MarkdownTheme.default
-        var altTheme = MarkdownTheme.default
-        altTheme.fonts.body = .systemFont(ofSize: 22)
-        altTheme.colors.body = .systemBlue
+    func `inlineDecorationCacheKey isolates keys, shares across twins, invalidates on theme or flush, and keeps unkeyed subclasses isolated`() {
+        let alice = RenderProbe.content("Hello @alice from chat")
+        let unkeyed = UnkeyedDecoratingView(); unkeyed.highlightColor = .systemRed
+        unkeyed.setContentImmediately(alice, theme: .default)
+        #expect(RenderProbe.color(at: "@alice", in: unkeyed.textLabelView.attributedText) == .systemRed)
+        unkeyed.highlightColor = .systemGreen
+        unkeyed.setContentImmediately(.init(), theme: .default); unkeyed.setContentImmediately(alice, theme: .default)
+        #expect(RenderProbe.color(at: "@alice", in: unkeyed.textLabelView.attributedText) == .systemGreen)
 
-        let view = MarkdownTextView()
-        view.setContentImmediately(content, theme: defaultTheme)
-        let defaultSize = view.boundingSize(for: 300)
-        let defaultDigest = RenderProbe.digest(view.textLabelView.attributedText)
-
-        view.setContentImmediately(content, theme: altTheme)
-        let altSize = view.boundingSize(for: 300)
-        let altDigest = RenderProbe.digest(view.textLabelView.attributedText)
-
-        #expect(altSize.height > defaultSize.height)
-        #expect(altDigest != defaultDigest)
-
-        view.setContentImmediately(content, theme: defaultTheme)
-        #expect(RenderProbe.digest(view.textLabelView.attributedText) == defaultDigest)
-    }
-
-    @MainActor
-    @Test
-    func `Two identical blockquotes keep distinct BlockquoteGroup instances when cached`() {
-        let markdown = """
-        > 相同引用 identical quote
-
-        中间段落
-
-        > 相同引用 identical quote
-        """
-        let content = RenderProbe.content(markdown, locale: .init(identifier: "zh-Hans"))
-
-        let firstView = MarkdownTextView()
-        firstView.setContentImmediately(content, theme: .default)
-
-        let secondView = MarkdownTextView()
-        secondView.setContentImmediately(content, theme: .default)
-        let height = secondView.boundingSize(for: 320).height
-        secondView.frame = CGRect(x: 0, y: 0, width: 320, height: height)
-        RenderProbe.layout(secondView)
-
-        #expect(secondView.blockquoteBars.count == 2)
-        #expect(secondView.blockquoteBars[0].frame.maxY <= secondView.blockquoteBars[1].frame.minY)
-    }
-
-    @MainActor
-    @Test
-    func `Unkeyed decorate subclass does not leak stale decoration across state changes`() {
-        let content = RenderProbe.content("Hello @alice from chat")
-        let view = UnkeyedDecoratingView()
-        view.highlightColor = .systemRed
-        view.setContentImmediately(content, theme: .default)
-
-        let redColor = view.textLabelView.attributedText.attribute(
-            .foregroundColor,
-            at: 6,
-            effectiveRange: nil,
-        ) as? PlatformColor
-        #expect(redColor == .systemRed)
-
-        // Subclass mutates external state and resets without calling `invalidateInlineDecoration()`.
-        view.highlightColor = .systemGreen
-        view.setContentImmediately(.init(), theme: .default)
-        view.setContentImmediately(content, theme: .default)
-
-        let greenColor = view.textLabelView.attributedText.attribute(
-            .foregroundColor,
-            at: 6,
-            effectiveRange: nil,
-        ) as? PlatformColor
-        #expect(greenColor == .systemGreen)
-    }
-
-    @MainActor
-    @Test
-    func `Keyed decorate subclass reuses cached document and invalidates when key changes`() {
-        let content = RenderProbe.content("Ping @bob right now")
-        let view = KeyedDecoratingView()
-        view.accent = .red
-        view.setContentImmediately(content, theme: .default)
-        #expect(view.decorationCalls > 0)
-
-        let callsAfterFirstBuild = view.decorationCalls
-        let secondView = KeyedDecoratingView()
-        secondView.accent = .red
-        secondView.setContentImmediately(content, theme: .default)
-        #expect(secondView.decorationCalls == 0)
-        #expect(
-            RenderProbe.digest(secondView.textLabelView.attributedText)
-                == RenderProbe.digest(view.textLabelView.attributedText),
-        )
-
-        // Changing the key triggers a fresh build with the new decoration.
-        secondView.accent = .blue
-        secondView.setContentImmediately(content, theme: .default)
-        #expect(secondView.decorationCalls > 0)
-        let blueColor = secondView.textLabelView.attributedText.attribute(
-            .foregroundColor,
-            at: 5,
-            effectiveRange: nil,
-        ) as? PlatformColor
-        #expect(blueColor == .systemBlue)
-
-        // `invalidateInlineDecoration()` flushes the cached entry even with the same key.
-        let callsBeforeInvalidate = secondView.decorationCalls
-        secondView.invalidateInlineDecoration()
-        #expect(secondView.decorationCalls > callsBeforeInvalidate)
-        #expect(callsAfterFirstBuild > 0)
-    }
-
-    @MainActor
-    @Test
-    func `inlineDecorationCacheKey strictly isolates keys, shares across sizing twin, and invalidates on theme, font, and scale changes`() {
         let content = RenderProbe.content("Ping @bob in chat with **中文** and `code`", locale: .init(identifier: "zh-Hans"))
+        func colorAtBob(_ view: MarkdownTextView) -> PlatformColor? { RenderProbe.color(at: "@bob", in: view.textLabelView.attributedText) }
 
-        // 1. Interleaved views with different keys and a plain view never cross-contaminate.
-        let redSizingTwin = KeyedDecoratingView()
-        redSizingTwin.accent = .red
-        redSizingTwin.setContentImmediately(content, theme: .default)
-        let redSize = redSizingTwin.boundingSize(for: 320)
-        #expect(redSizingTwin.decorationCalls > 0)
+        let redTwin = KeyedDecoratingView(); redTwin.accent = .red; redTwin.setContentImmediately(content, theme: .default)
+        let redSize = redTwin.boundingSize(for: 320)
+        let blueView = KeyedDecoratingView(); blueView.accent = .blue; blueView.setContentImmediately(content, theme: .default)
+        let plainView = MarkdownTextView(); plainView.setContentImmediately(content, theme: .default)
+        #expect(redTwin.decorationCalls > 0 && blueView.decorationCalls > 0)
 
-        let blueView = KeyedDecoratingView()
-        blueView.accent = .blue
-        blueView.setContentImmediately(content, theme: .default)
-        #expect(blueView.decorationCalls > 0)
+        let redVisible = KeyedDecoratingView(); redVisible.accent = .red; redVisible.setContentImmediately(content, theme: .default)
+        let blueVisible = KeyedDecoratingView(); blueVisible.accent = .blue; blueVisible.setContentImmediately(content, theme: .default)
+        #expect(redVisible.decorationCalls == 0 && redVisible.boundingSize(for: 320) == redSize && blueVisible.decorationCalls == 0)
+        RenderProbe.expectEqualDigest(redVisible.textLabelView.attributedText, redTwin.textLabelView.attributedText)
+        #expect(colorAtBob(redVisible) == .systemRed && colorAtBob(blueVisible) == .systemBlue && colorAtBob(plainView) == MarkdownTheme.default.colors.body)
 
-        let plainView = MarkdownTextView()
-        plainView.setContentImmediately(content, theme: .default)
+        blueVisible.accent = .red; blueVisible.setContentImmediately(content, theme: .default)
+        #expect(colorAtBob(blueVisible) == .systemRed)
+        let beforeInvalidate = blueVisible.decorationCalls
+        blueVisible.invalidateInlineDecoration()
+        #expect(blueVisible.decorationCalls > beforeInvalidate)
 
-        // Second view with `.red` hits cache populated by `redSizingTwin` (0 decoration calls).
-        let redVisible = KeyedDecoratingView()
-        redVisible.accent = .red
-        redVisible.setContentImmediately(content, theme: .default)
-        #expect(redVisible.decorationCalls == 0)
-        #expect(redVisible.boundingSize(for: 320) == redSize)
+        let themeMutations: [(inout MarkdownTheme) -> Void] = [{ $0.scaleFont(by: .huge) }, { $0.align(to: 26) }, { $0.colors.body = .systemPurple }]
+        for (idx, mutate) in themeMutations.enumerated() {
+            var theme = MarkdownTheme.default; mutate(&theme)
+            let before = redVisible.decorationCalls
+            redVisible.setContentImmediately(content, theme: theme)
+            #expect(redVisible.decorationCalls > before)
+            if idx == 0 { #expect(redVisible.boundingSize(for: 320).height > redSize.height) }
+            if idx == 1 { #expect(RenderProbe.font(at: "Ping", in: redVisible.textLabelView.attributedText)?.pointSize == 26) }
+            if idx == 2 { #expect(RenderProbe.color(at: "Ping", in: redVisible.textLabelView.attributedText) == .systemPurple) }
+        }
 
-        // Second view with `.blue` hits cache populated by `blueView` (0 decoration calls).
-        let blueVisible = KeyedDecoratingView()
-        blueVisible.accent = .blue
-        blueVisible.setContentImmediately(content, theme: .default)
-        #expect(blueVisible.decorationCalls == 0)
+        let mixed = RenderProbe.content("Hello @bob\n\n```swift\nlet x = 1\n```\n\nBye @bob")
+        let mixedRedTwin = KeyedDecoratingView(); mixedRedTwin.accent = .red; mixedRedTwin.setContentImmediately(mixed, theme: .default)
+        let mixedRedVisible = KeyedDecoratingView(); mixedRedVisible.accent = .red; mixedRedVisible.setContentImmediately(mixed, theme: .default)
+        let mixedBlueVisible = KeyedDecoratingView(); mixedBlueVisible.accent = .blue; mixedBlueVisible.setContentImmediately(mixed, theme: .default)
+        #expect(mixedRedTwin.decorationCalls > 0 && mixedRedVisible.decorationCalls == 0 && mixedBlueVisible.decorationCalls > 0 && colorAtBob(mixedBlueVisible) == .systemBlue)
 
-        let atOffset = (content.blocks.isEmpty ? 0 : (redVisible.textLabelView.attributedText.string as NSString).range(of: "@bob").location)
-        #expect(redVisible.textLabelView.attributedText.attribute(.foregroundColor, at: atOffset, effectiveRange: nil) as? PlatformColor == .systemRed)
-        #expect(blueVisible.textLabelView.attributedText.attribute(.foregroundColor, at: atOffset, effectiveRange: nil) as? PlatformColor == .systemBlue)
-        #expect(plainView.textLabelView.attributedText.attribute(.foregroundColor, at: atOffset, effectiveRange: nil) as? PlatformColor == MarkdownTheme.default.colors.body)
-
-        // 2. Switching theme color, font, FontScale, or aligned point size invalidates cache even with the same key.
-        var largeScaledTheme = MarkdownTheme.default
-        largeScaledTheme.scaleFont(by: .huge)
-        redVisible.setContentImmediately(content, theme: largeScaledTheme)
-        #expect(redVisible.decorationCalls > 0)
-        let hugeSize = redVisible.boundingSize(for: 320)
-        #expect(hugeSize.height > redSize.height)
-
-        var alignedTheme = MarkdownTheme.default
-        alignedTheme.align(to: 26)
-        let callsBeforeAlign = redVisible.decorationCalls
-        redVisible.setContentImmediately(content, theme: alignedTheme)
-        #expect(redVisible.decorationCalls > callsBeforeAlign)
-        #expect(RenderProbe.font(at: "Ping", in: redVisible.textLabelView.attributedText)?.pointSize == 26)
-
-        var tintedTheme = MarkdownTheme.default
-        tintedTheme.colors.body = .systemPurple
-        let callsBeforeColor = redVisible.decorationCalls
-        redVisible.setContentImmediately(content, theme: tintedTheme)
-        #expect(redVisible.decorationCalls > callsBeforeColor)
-        #expect(RenderProbe.color(at: "Ping", in: redVisible.textLabelView.attributedText) == .systemPurple)
-
-        // 3. Mixed document (code + prose) also shares pure blocks for matching key and isolates different keys.
-        let mixedContent = RenderProbe.content("Hello @bob\n\n```swift\nlet x = 1\n```\n\nBye @bob")
-        let mixedRedTwin = KeyedDecoratingView()
-        mixedRedTwin.accent = .red
-        mixedRedTwin.setContentImmediately(mixedContent, theme: .default)
-        #expect(mixedRedTwin.decorationCalls > 0)
-
-        let mixedRedVisible = KeyedDecoratingView()
-        mixedRedVisible.accent = .red
-        mixedRedVisible.setContentImmediately(mixedContent, theme: .default)
-        #expect(mixedRedVisible.decorationCalls == 0)
-
-        let mixedBlueVisible = KeyedDecoratingView()
-        mixedBlueVisible.accent = .blue
-        mixedBlueVisible.setContentImmediately(mixedContent, theme: .default)
-        #expect(mixedBlueVisible.decorationCalls > 0)
-        let bobRange = (mixedBlueVisible.textLabelView.attributedText.string as NSString).range(of: "@bob")
-        #expect(mixedBlueVisible.textLabelView.attributedText.attribute(.foregroundColor, at: bobRange.location, effectiveRange: nil) as? PlatformColor == .systemBlue)
-
-        // 4. Plain MarkdownTextView sizing twin and MarkdownStreamView share cache; unkeyed MarkdownStreamView subclass stays isolated.
-        let streamShared = RenderProbe.content("Shared between text view and stream view.")
-        let textTwin = MarkdownTextView()
-        textTwin.setContentImmediately(streamShared, theme: .default)
-        let streamView = MarkdownStreamView()
-        streamView.setContentImmediately(streamShared, theme: .default)
-        #expect(
-            RenderProbe.digest(textTwin.textLabelView.attributedText)
-                == RenderProbe.digest(streamView.textLabelView.attributedText),
-        )
+        let shared = RenderProbe.content("Shared between text view and stream view.")
+        let textTwin = MarkdownTextView(); textTwin.setContentImmediately(shared, theme: .default)
+        let streamView = MarkdownStreamView(); streamView.setContentImmediately(shared, theme: .default)
         #expect(textTwin.textLabelView.attributedText === streamView.textLabelView.attributedText)
 
-        let unkeyedStream = UnkeyedStreamDecoratingView()
-        unkeyedStream.setContentImmediately(content, theme: .default)
-        let streamBobRange = (unkeyedStream.textLabelView.attributedText.string as NSString).range(of: "@bob")
-        #expect(unkeyedStream.textLabelView.attributedText.attribute(.foregroundColor, at: streamBobRange.location, effectiveRange: nil) as? PlatformColor == .systemOrange)
+        let unkeyedStream = UnkeyedStreamDecoratingView(); unkeyedStream.setContentImmediately(content, theme: .default)
+        #expect(colorAtBob(unkeyedStream) == .systemOrange)
 
-        // 5. Cycling more than perContentCacheLimit (4) distinct themes on one MarkdownContent evicts cleanly without stale entries.
-        let evictionView = KeyedDecoratingView()
-        evictionView.accent = .red
+        let evictionView = KeyedDecoratingView(); evictionView.accent = .red
         for pointSize in [12.0, 14.0, 16.0, 18.0, 20.0, 22.0] as [CGFloat] {
-            var theme = MarkdownTheme.default
-            theme.align(to: pointSize)
+            var theme = MarkdownTheme.default; theme.align(to: pointSize)
             evictionView.setContentImmediately(content, theme: theme)
             #expect(RenderProbe.font(at: "Ping", in: evictionView.textLabelView.attributedText)?.pointSize == pointSize)
         }
     }
 
-    @MainActor
-    @Test
-    func `MarkdownContent prewarm caches pure and mixed documents identically to cold build`() {
-        // Empty content prewarm is a safe no-op.
-        let empty = MarkdownContent()
-        empty.prewarm(theme: .default)
-
-        let pureA = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        let pureB = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        pureA.prewarm(theme: .default)
-        pureA.prewarm(theme: .default) // idempotent
-
-        let viewA = MarkdownTextView()
-        viewA.setContentImmediately(pureA, theme: .default)
-        let viewB = MarkdownTextView()
-        viewB.setContentImmediately(pureB, theme: .default)
-        #expect(
-            RenderProbe.digest(viewA.textLabelView.attributedText)
-                == RenderProbe.digest(viewB.textLabelView.attributedText),
-        )
-
-        let mixedA = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-        let mixedB = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-        mixedA.prewarm(theme: .default)
-        mixedA.prewarm(theme: .default) // idempotent for mixed documents too
-
-        let mixedViewA = MarkdownTextView()
-        mixedViewA.setContentImmediately(mixedA, theme: .default)
-        let mixedViewB = MarkdownTextView()
-        mixedViewB.setContentImmediately(mixedB, theme: .default)
-
-        #expect(mixedViewA.contextViews.count == 2)
-        #expect(
-            RenderProbe.digest(mixedViewA.textLabelView.attributedText)
-                == RenderProbe.digest(mixedViewB.textLabelView.attributedText),
-        )
-    }
-
-    @MainActor
-    @Test
-    func `MarkdownContent prewarm matches cold render byte-for-byte across all morphologies including math, images, links, and CJK styles`() throws {
+    @Test(arguments: [richChatMarkdown, mixedContextMarkdown, allMorphologiesPureMarkdown, allMorphologiesMixedMarkdown])
+    func `MarkdownContent prewarm matches cold render byte-for-byte across all morphologies`(markdown: String) throws {
+        MarkdownContent().prewarm(theme: .default)
         let locale = Locale(identifier: "zh-Hans")
-        let width: CGFloat = 360
+        let prewarmed = RenderProbe.content(markdown, theme: .default, locale: locale)
+        let cold = RenderProbe.content(markdown, theme: .default, locale: locale)
+        if markdown.contains("$E = mc^2$") { #expect(!prewarmed.rendered.isEmpty) }
+        prewarmed.prewarm(theme: .default); prewarmed.prewarm(theme: .default)
 
-        for markdown in [Self.allMorphologiesPureMarkdown, Self.allMorphologiesMixedMarkdown] {
-            let prewarmed = RenderProbe.content(markdown, theme: .default, locale: locale)
-            let cold = RenderProbe.content(markdown, theme: .default, locale: locale)
+        let (prewarmedView, prewarmedSize) = renderAndLayout(prewarmed, width: 360)
+        let (coldView, coldSize) = renderAndLayout(cold, width: 360)
 
-            #expect(!prewarmed.rendered.isEmpty, "math expressions should populate rendered map")
-            prewarmed.prewarm(theme: .default)
-            prewarmed.prewarm(theme: .default)
-
-            let prewarmedView = MarkdownTextView()
-            prewarmedView.setContentImmediately(prewarmed, theme: .default)
-            let prewarmedSize = prewarmedView.boundingSize(for: width)
-            prewarmedView.frame = CGRect(origin: .zero, size: prewarmedSize)
-            RenderProbe.layout(prewarmedView)
-
-            let coldView = MarkdownTextView()
-            coldView.setContentImmediately(cold, theme: .default)
-            let coldSize = coldView.boundingSize(for: width)
-            coldView.frame = CGRect(origin: .zero, size: coldSize)
-            RenderProbe.layout(coldView)
-
-            let prewarmedDigest = RenderProbe.digest(prewarmedView.textLabelView.attributedText)
-            let coldDigest = RenderProbe.digest(coldView.textLabelView.attributedText)
-            #expect(
-                prewarmedDigest == coldDigest,
-                "\(RenderProbe.firstDifference(prewarmedDigest, coldDigest))",
-            )
-            #expect(
-                RenderProbe.attachmentTexts(in: prewarmedView.textLabelView.attributedText)
-                    == RenderProbe.attachmentTexts(in: coldView.textLabelView.attributedText),
-            )
-            #expect(prewarmedSize == coldSize)
-            #expect(prewarmedView.contextViews.count == coldView.contextViews.count)
-            #expect(prewarmedView.blockquoteBars.count == coldView.blockquoteBars.count)
-
-            // Whole-document `fixAttributes` sweep must be a fixed point on prewarmed output.
-            let swept = try #require(prewarmedView.textLabelView.attributedText.mutableCopy() as? NSMutableAttributedString)
-            swept.fixAttributes(in: NSRange(location: 0, length: swept.length))
-            let sweptDigest = RenderProbe.digest(swept)
-            #expect(
-                prewarmedDigest == sweptDigest,
-                "\(RenderProbe.firstDifference(prewarmedDigest, sweptDigest))",
-            )
-        }
+        RenderProbe.expectEqualDigest(prewarmedView.textLabelView.attributedText, coldView.textLabelView.attributedText)
+        #expect(RenderProbe.attachmentTexts(in: prewarmedView.textLabelView.attributedText) == RenderProbe.attachmentTexts(in: coldView.textLabelView.attributedText))
+        #expect(prewarmedSize == coldSize && prewarmedView.contextViews.count == coldView.contextViews.count && prewarmedView.blockquoteBars.count == coldView.blockquoteBars.count)
+        try RenderProbe.expectFixedAttributes(prewarmedView.textLabelView.attributedText)
     }
 
-    @MainActor
     @Test
     func `Math-bearing documents render math attachments while math-free documents skip rendering`() {
-        let mathFree = RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans"))
-        #expect(mathFree.rendered.isEmpty)
-
-        let mathDoc = RenderProbe.content("""
-        Inline $x^2$ and block:
-
-        $$
-        a^2 + b^2 = c^2
-        $$
-        """)
+        #expect(RenderProbe.content(Self.richChatMarkdown, locale: .init(identifier: "zh-Hans")).rendered.isEmpty)
+        let mathDoc = RenderProbe.content("Inline $x^2$ and block:\n\n$$\na^2 + b^2 = c^2\n$$")
         #expect(mathDoc.rendered.count == 2)
 
-        let view = MarkdownTextView()
-        view.setContentImmediately(mathDoc, theme: .default)
+        let view = MarkdownTextView(); view.setContentImmediately(mathDoc, theme: .default)
         let size = view.boundingSize(for: 320)
-        #expect(size.width > 0)
-        #expect(size.height > 0)
-
-        var latexValues: [String] = []
-        let text = view.textLabelView.attributedText
-        text.enumerateAttribute(.mathLatexContent, in: NSRange(location: 0, length: text.length)) { value, _, _ in
-            if let latex = value as? String {
-                latexValues.append(latex.trimmingCharacters(in: .whitespacesAndNewlines))
-            }
-        }
-        #expect(latexValues.contains("x^2"))
-        #expect(latexValues.contains("a^2 + b^2 = c^2"))
+        #expect(size.width > 0 && size.height > 0)
+        let latex = view.textLabelView.attributedText.attributeRuns(for: .mathLatexContent, as: String.self).map { $0.value.trimmingCharacters(in: .whitespacesAndNewlines) }
+        #expect(latex.contains("x^2") && latex.contains("a^2 + b^2 = c^2"))
     }
 
-    // MARK: - Throttle & Lazy Highlight Observer
+    // MARK: - Throttle, Lazy Observer & Memory
 
-    @MainActor
     @Test
-    func `setContent coalesces updates and setContentImmediately cancels pending work`() async throws {
-        let view = MarkdownTextView()
-        view.throttleInterval = 0.05
-
+    func `setContent coalesces updates, flushes on interval change, delivers sync for nil or zero, and cancels on immediate or reset`() async throws {
+        let view = MarkdownTextView(); view.throttleInterval = 0.05
         view.setContent(RenderProbe.content("first"))
         #expect(view.textLabelView.attributedText.string == "first\n")
-
-        view.setContent(RenderProbe.content("second"))
-        view.setContent(RenderProbe.content("third"))
+        view.setContent(RenderProbe.content("second")); view.setContent(RenderProbe.content("third"))
         #expect(view.textLabelView.attributedText.string == "first\n")
 
-        // Immediate update cancels the pending "third" update.
         view.setContentImmediately(RenderProbe.content("immediate"))
         #expect(view.textLabelView.attributedText.string == "immediate\n")
-
         try await Task.sleep(for: .milliseconds(90))
         #expect(view.textLabelView.attributedText.string == "immediate\n")
 
-        // Throttled delivery still delivers the latest value after the window.
-        view.setContent(RenderProbe.content("stream-1"))
-        view.setContent(RenderProbe.content("stream-2"))
-        view.setContent(RenderProbe.content("stream-3"))
+        view.setContent(RenderProbe.content("stream-1")); view.setContent(RenderProbe.content("stream-2")); view.setContent(RenderProbe.content("stream-3"))
         #expect(view.textLabelView.attributedText.string == "stream-1\n")
-
         try await Task.sleep(for: .milliseconds(90))
         #expect(view.textLabelView.attributedText.string == "stream-3\n")
-    }
 
-    @MainActor
-    @Test
-    func `Changing throttleInterval flushes pending streamed content`() {
-        let view = MarkdownTextView()
         view.throttleInterval = 1.0
-
-        view.setContent(RenderProbe.content("initial"))
-        view.setContent(RenderProbe.content("queued"))
+        view.setContent(RenderProbe.content("initial")); view.setContent(RenderProbe.content("queued"))
         #expect(view.textLabelView.attributedText.string == "initial\n")
-
         view.throttleInterval = 0.05
         #expect(view.textLabelView.attributedText.string == "queued\n")
-    }
 
-    @MainActor
-    @Test
-    func `CodeHighlighter observer registers lazily only when a code block is rendered`() {
-        let view = MarkdownTextView()
-        #expect(view.highlightObserver == nil)
-
-        view.setContentImmediately(RenderProbe.content(Self.richChatMarkdown), theme: .default)
-        #expect(view.highlightObserver == nil)
-        #expect(view.renderedHighlightKeys.isEmpty)
-
-        view.setContentImmediately(RenderProbe.content(Self.mixedContextMarkdown), theme: .default)
-        #expect(view.highlightObserver != nil)
-        #expect(!view.renderedHighlightKeys.isEmpty)
-
-        // Once code blocks are cleared, untargeted highlight notifications must not rebuild or mutate the view.
-        let pure = RenderProbe.content("Plain after code")
-        let applyCounter = ApplyCountingMarkdownView()
-        applyCounter.setContentImmediately(RenderProbe.content(Self.mixedContextMarkdown), theme: .default)
-        #expect(applyCounter.highlightObserver != nil)
-        applyCounter.setContentImmediately(pure, theme: .default)
-        #expect(applyCounter.renderedHighlightKeys.isEmpty)
-        let countBeforeNotification = applyCounter.applyDocumentCount
-        NotificationCenter.default.post(name: CodeHighlighter.highlightDidUpdateNotification, object: nil)
-        #expect(applyCounter.applyDocumentCount == countBeforeNotification)
-    }
-
-    @MainActor
-    @Test
-    func `Nil or zero throttleInterval delivers immediately and reset cancels pending updates`() async throws {
-        let view = MarkdownTextView()
+        view.throttleInterval = 1.0
+        view.setContent(RenderProbe.content("before-nil")); view.setContent(RenderProbe.content("flushed-on-nil"))
         view.throttleInterval = nil
-        view.setContent(RenderProbe.content("sync-1"))
-        view.setContent(RenderProbe.content("sync-2"))
+        #expect(view.textLabelView.attributedText.string == "flushed-on-nil\n")
+
+        view.setContent(RenderProbe.content("sync-1")); view.setContent(RenderProbe.content("sync-2"))
         #expect(view.textLabelView.attributedText.string == "sync-2\n")
 
         view.throttleInterval = 0
-        view.setContent(RenderProbe.content("zero-1"))
-        view.setContent(RenderProbe.content("zero-2"))
+        view.setContent(RenderProbe.content("zero-1")); view.setContent(RenderProbe.content("zero-2"))
         #expect(view.textLabelView.attributedText.string == "zero-2\n")
 
         view.throttleInterval = 0.05
-        view.setContent(RenderProbe.content("first"))
-        view.setContent(RenderProbe.content("should-be-cancelled"))
+        view.setContent(RenderProbe.content("first")); view.setContent(RenderProbe.content("cancelled"))
         view.reset()
         #expect(view.textLabelView.attributedText.length == 0)
-
         try await Task.sleep(for: .milliseconds(90))
         #expect(view.textLabelView.attributedText.length == 0)
     }
 
-    @MainActor
     @Test
-    func `Background thread CodeHighlighter notification safely updates CodeView on MainActor`() async throws {
-        let uniqueCode = "let backgroundNotifyToken_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_")) = 123"
-        let markdown = """
-        ```swift
-        \(uniqueCode)
-        ```
-        """
-        let view = RenderProbe.view(markdown)
-        let codeView = try #require(view.contextViews.compactMap { $0 as? CodeView }.first)
-        let parsedBlock = MarkdownParser().parse(markdown).document.first
-        guard case let .codeBlock(language, rawContent) = parsedBlock else {
-            Issue.record("Expected code block")
-            return
+    func `CodeHighlighter observer registers lazily and safely handles background notifications`() async throws {
+        let view = MarkdownTextView()
+        #expect(view.highlightObserver == nil)
+        view.setContentImmediately(RenderProbe.content(Self.richChatMarkdown), theme: .default)
+        #expect(view.highlightObserver == nil && view.renderedHighlightKeys.isEmpty)
+        view.setContentImmediately(RenderProbe.content(Self.mixedContextMarkdown), theme: .default)
+        #expect(view.highlightObserver != nil && !view.renderedHighlightKeys.isEmpty)
+
+        let counter = ApplyCountingMarkdownView()
+        counter.setContentImmediately(RenderProbe.content(Self.mixedContextMarkdown), theme: .default)
+        counter.setContentImmediately(RenderProbe.content("Plain after code"), theme: .default)
+        let before = counter.applyDocumentCount
+        NotificationCenter.default.post(name: CodeHighlighter.highlightDidUpdateNotification, object: nil)
+        #expect(counter.renderedHighlightKeys.isEmpty && counter.applyDocumentCount == before)
+
+        let markdown = "```swift\nlet backgroundNotifyToken_\(UUID().uuidString.replacingOccurrences(of: "-", with: "_")) = 123\n```"
+        let bgView = RenderProbe.view(markdown)
+        let codeView = try #require(bgView.firstCodeView)
+        guard case let .codeBlock(language, rawContent) = MarkdownParser().parse(markdown).document.first else {
+            Issue.record("Expected code block"); return
         }
         let key = CodeHighlighter.current.key(for: rawContent, language: language)
         _ = CodeHighlighter.current.highlight(key: key, content: rawContent, language: language)
 
-        // Post from a background queue to exercise the non-main-thread hop in `ensureHighlightObserverIfNeeded`.
-        let notificationName = CodeHighlighter.highlightDidUpdateNotification
-        let keysUserInfoKey = CodeHighlighter.highlightedKeysUserInfoKey
+        let name = CodeHighlighter.highlightDidUpdateNotification, keysKey = CodeHighlighter.highlightedKeysUserInfoKey
         await withCheckedContinuation { continuation in
             DispatchQueue.global(qos: .userInitiated).async {
-                NotificationCenter.default.post(
-                    name: notificationName,
-                    object: nil,
-                    userInfo: [keysUserInfoKey: Set([key])],
-                )
+                NotificationCenter.default.post(name: name, object: nil, userInfo: [keysKey: Set([key])])
                 continuation.resume()
             }
         }
-        // Let the dispatched main-queue update execute.
         try await Task.sleep(for: .milliseconds(30))
-
         #expect(codeView.highlightedKey == key)
+        _ = bgView
     }
 
-    @MainActor
     @Test
     func `Views with lazy observers, active throttles, streaming, and render caches release with zero memory leaks`() async throws {
-        let retainedContent = RenderProbe.content("Ping @bob with **中文**")
-        let mixedContent = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
-
-        weak var weakPlain: MarkdownTextView?
-        weak var weakCodeViewHost: MarkdownTextView?
-        weak var weakThrottled: MarkdownTextView?
-        weak var weakStream: MarkdownStreamView?
-        weak var weakKeyed: KeyedDecoratingView?
+        let retained = RenderProbe.content("Ping @bob with **中文**"), mixed = RenderProbe.content(Self.mixedContextMarkdown, locale: .init(identifier: "zh-Hans"))
+        weak var weakPlain: MarkdownTextView?, weakCodeHost: MarkdownTextView?, weakThrottled: MarkdownTextView?, weakStream: MarkdownStreamView?, weakKeyed: KeyedDecoratingView?
 
         autoreleasepool {
-            let plain = MarkdownTextView()
-            plain.setContentImmediately(retainedContent, theme: .default)
-            weakPlain = plain
-
-            let codeHost = MarkdownTextView()
-            codeHost.setContentImmediately(mixedContent, theme: .default)
-            #expect(codeHost.highlightObserver != nil)
-            weakCodeViewHost = codeHost
-
-            let throttled = MarkdownTextView()
-            throttled.throttleInterval = 0.2
-            throttled.setContent(RenderProbe.content("start"))
-            throttled.setContent(RenderProbe.content("in-flight"))
-            weakThrottled = throttled
-
-            let stream = MarkdownStreamView()
-            stream.isStreaming = true
-            stream.setContent(mixedContent)
-            weakStream = stream
-
-            let keyed = KeyedDecoratingView()
-            keyed.accent = .red
-            keyed.setContentImmediately(retainedContent, theme: .default)
-            weakKeyed = keyed
+            let plain = MarkdownTextView(); plain.setContentImmediately(retained, theme: .default); weakPlain = plain
+            let codeHost = MarkdownTextView(); codeHost.setContentImmediately(mixed, theme: .default)
+            #expect(codeHost.highlightObserver != nil); weakCodeHost = codeHost
+            let throttled = MarkdownTextView(); throttled.throttleInterval = 0.2
+            throttled.setContent(RenderProbe.content("start")); throttled.setContent(RenderProbe.content("in-flight")); weakThrottled = throttled
+            let stream = MarkdownStreamView(); stream.isStreaming = true; stream.setContent(mixed); weakStream = stream
+            let keyed = KeyedDecoratingView(); keyed.accent = .red; keyed.setContentImmediately(retained, theme: .default); weakKeyed = keyed
         }
 
-        #expect(weakPlain == nil)
-        #expect(weakCodeViewHost == nil)
-        #expect(weakThrottled == nil)
-        #expect(weakStream == nil)
-        #expect(weakKeyed == nil)
-
-        // Post notifications (main + background, with & without keys) after views deallocated to verify observer removal.
-        NotificationCenter.default.post(name: CodeHighlighter.highlightDidUpdateNotification, object: nil)
-        NotificationCenter.default.post(
-            name: CodeHighlighter.highlightDidUpdateNotification,
-            object: nil,
-            userInfo: [CodeHighlighter.highlightedKeysUserInfoKey: Set([42])],
-        )
-        let notificationName = CodeHighlighter.highlightDidUpdateNotification
-        await withCheckedContinuation { continuation in
-            DispatchQueue.global().async {
-                NotificationCenter.default.post(name: notificationName, object: nil)
-                continuation.resume()
-            }
-        }
+        #expect(weakPlain == nil && weakCodeHost == nil && weakThrottled == nil && weakStream == nil && weakKeyed == nil)
+        let name = CodeHighlighter.highlightDidUpdateNotification
+        NotificationCenter.default.post(name: name, object: nil)
+        NotificationCenter.default.post(name: name, object: nil, userInfo: [CodeHighlighter.highlightedKeysUserInfoKey: Set([42])])
+        await withCheckedContinuation { continuation in DispatchQueue.global().async { NotificationCenter.default.post(name: name, object: nil); continuation.resume() } }
         try await Task.sleep(for: .milliseconds(240))
-        #expect(retainedContent.blocks.count == 1)
+        #expect(retained.blocks.count == 1)
     }
 
-    // MARK: - Line Counting & Font Resolution
-
-    @MainActor
     @Test
     func `CodeViewConfiguration lineCount counts LF, CRLF, CR, and Unicode line breaks accurately`() {
         let samples: [(String, Int)] = [
-            ("", 1),
-            ("single line", 1),
-            ("a\nb", 2),
-            ("a\nb\n", 3),
-            ("a\r\nb\r\nc", 3),
-            ("a\rb\rc", 3),
-            ("\n\n\n", 4),
-            ("line1\u{2028}line2\u{2029}line3", 3),
-            ("let x = 1\r\n\r\nlet y = 2\n", 4),
+            ("", 1), ("single line", 1), ("a\nb", 2), ("a\nb\n", 3), ("a\r\nb\r\nc", 3),
+            ("a\rb\rc", 3), ("\n\n\n", 4), ("line1\u{2028}line2\u{2029}line3", 3), ("let x = 1\r\n\r\nlet y = 2\n", 4),
         ]
-        for (sample, expected) in samples {
-            #expect(
-                CodeViewConfiguration.lineCount(in: sample) == expected,
-                "mismatch for \(sample.debugDescription)",
-            )
-        }
-    }
-}
-
-private final class LayoutCountingMarkdownView: MarkdownTextView {
-    var layoutPassCount = 0
-
-    #if canImport(UIKit)
-        override func layoutSubviews() {
-            layoutPassCount += 1
-            super.layoutSubviews()
-        }
-    #elseif canImport(AppKit)
-        override func layout() {
-            layoutPassCount += 1
-            super.layout()
-        }
-    #endif
-}
-
-private final class UnkeyedDecoratingView: MarkdownTextView {
-    var highlightColor: PlatformColor = .systemRed
-
-    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString {
-        guard let range = text.string.range(of: "@alice") else { return text }
-        let mutable = NSMutableAttributedString(attributedString: text)
-        mutable.addAttribute(.foregroundColor, value: highlightColor, range: NSRange(range, in: text.string))
-        return mutable
-    }
-}
-
-private final class KeyedDecoratingView: MarkdownTextView {
-    enum Accent: Hashable {
-        case red
-        case blue
-
-        var color: PlatformColor {
-            switch self {
-            case .red: .systemRed
-            case .blue: .systemBlue
-            }
-        }
-    }
-
-    var accent: Accent = .red
-    var decorationCalls = 0
-
-    override var inlineDecorationCacheKey: AnyHashable? {
-        accent
-    }
-
-    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString {
-        decorationCalls += 1
-        guard let range = text.string.range(of: "@bob") else { return text }
-        let mutable = NSMutableAttributedString(attributedString: text)
-        mutable.addAttribute(.foregroundColor, value: accent.color, range: NSRange(range, in: text.string))
-        return mutable
-    }
-}
-
-private final class UnkeyedStreamDecoratingView: MarkdownStreamView {
-    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString {
-        guard let range = text.string.range(of: "@bob") else { return text }
-        let mutable = NSMutableAttributedString(attributedString: text)
-        mutable.addAttribute(.foregroundColor, value: PlatformColor.systemOrange, range: NSRange(range, in: text.string))
-        return mutable
-    }
-}
-
-private final class ApplyCountingMarkdownView: MarkdownTextView {
-    var applyDocumentCount = 0
-
-    override func applyDocument(_ document: NSAttributedString, newContextViews: [PlatformView], animated: Bool) {
-        applyDocumentCount += 1
-        super.applyDocument(document, newContextViews: newContextViews, animated: animated)
+        for (sample, expected) in samples { #expect(CodeViewConfiguration.lineCount(in: sample) == expected, "mismatch for \(sample.debugDescription)") }
     }
 }
 
 @MainActor
-private func flushLayoutIfNeeded(_ view: MarkdownTextView) {
+private func tint(_ needle: String, color: PlatformColor, in text: NSAttributedString) -> NSAttributedString {
+    guard let range = text.string.range(of: needle) else { return text }
+    let mutable = NSMutableAttributedString(attributedString: text)
+    mutable.addAttribute(.foregroundColor, value: color, range: NSRange(range, in: text.string))
+    return mutable
+}
+
+@MainActor
+private final class LayoutCountingMarkdownView: MarkdownTextView {
+    var layoutPassCount = 0
     #if canImport(UIKit)
-        view.layoutIfNeeded()
+        override func layoutSubviews() { layoutPassCount += 1; super.layoutSubviews() }
     #elseif canImport(AppKit)
-        view.layoutSubtreeIfNeeded()
+        override func layout() { layoutPassCount += 1; super.layout() }
     #endif
+}
+
+@MainActor
+private final class UnkeyedDecoratingView: MarkdownTextView {
+    var highlightColor: PlatformColor = .systemRed
+    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString { tint("@alice", color: highlightColor, in: text) }
+}
+
+@MainActor
+private final class KeyedDecoratingView: MarkdownTextView {
+    enum Accent: Hashable { case red, blue; var color: PlatformColor { self == .red ? .systemRed : .systemBlue } }
+    var accent: Accent = .red, decorationCalls = 0
+    override var inlineDecorationCacheKey: AnyHashable? { accent }
+    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString { decorationCalls += 1; return tint("@bob", color: accent.color, in: text) }
+}
+
+@MainActor
+private final class UnkeyedStreamDecoratingView: MarkdownStreamView {
+    override func decorate(inlineText text: NSAttributedString, theme _: MarkdownTheme) -> NSAttributedString { tint("@bob", color: .systemOrange, in: text) }
+}
+
+@MainActor
+private final class ApplyCountingMarkdownView: MarkdownTextView {
+    var applyDocumentCount = 0
+    override func applyDocument(_ document: NSAttributedString, newContextViews: [PlatformView], animated: Bool) {
+        applyDocumentCount += 1
+        super.applyDocument(document, newContextViews: newContextViews, animated: animated)
+    }
 }

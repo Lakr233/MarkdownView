@@ -1,87 +1,82 @@
-//
-//  ContentView.swift
-//  ExampleWatch Watch App
-//
+// ContentView.swift
 
 import SwiftUI
 import WatchMarkdownView
 
 struct ContentView: View {
-    private let outputAnchor = "stream-output"
-
-    @State private var markdownText: String = ""
+    @State private var markdownText = ""
     @State private var playing = false
 
-    private var displayMarkdown: String {
-        markdownText.completedForStreamingPreview()
-    }
-
     var body: some View {
-        ScrollViewReader { proxy in
-            ScrollView {
-                VStack(alignment: .center, spacing: 12) {
-                    WatchMarkdownView(markdown: displayMarkdown)
-                        .id(displayMarkdown)
-
-                    if playing {
-                        ProgressView()
-                            .tint(.white)
-                    } else {
-                        Button {
-                            startStreaming(with: proxy)
-                        } label: {
-                            Image(systemName: "play.fill")
-                                .font(.system(size: 18, weight: .semibold))
-                        }
+        let markdown = markdownText.completedForStreamingPreview()
+        ScrollView {
+            VStack(alignment: .center, spacing: 12) {
+                WatchMarkdownView(markdown: markdown)
+                    .id(markdown)
+                if playing {
+                    ProgressView().tint(.white)
+                } else {
+                    Button(action: startStreaming) {
+                        Image(systemName: "play.fill")
+                            .font(.system(size: 18, weight: .semibold))
                     }
                 }
-                .padding()
             }
-            .navigationTitle("MarkdownView")
+            .padding()
         }
+        .navigationTitle("MarkdownView")
     }
 
     @MainActor
-    private func startStreaming(with _: ScrollViewProxy) {
+    private func startStreaming() {
         guard !playing else { return }
-
         markdownText = ""
         playing = true
-
         Task {
-            var copy = document
-            while !copy.isEmpty {
+            var remaining = Self.demoMarkdown[...]
+            while !remaining.isEmpty {
                 try? await Task.sleep(for: .milliseconds(35))
-                let chunk = String(copy.prefix(4))
-                copy.removeFirst(min(4, copy.count))
-                await MainActor.run {
-                    markdownText += chunk
-                }
+                markdownText.append(contentsOf: remaining.prefix(4))
+                remaining = remaining.dropFirst(4)
             }
-            await MainActor.run {
-                playing = false
-            }
+            playing = false
         }
     }
+
+    private static let demoMarkdown = """
+    A **demo** of `WatchMarkdownView` with *italic* text and [links](https://example.com).
+
+    ## Features
+    - **Bold**, *italic*, and `code`
+    - Bulleted, numbered, and task lists
+
+    ```swift
+    struct HelloWorld { func greet() { print("Hello!") } }
+    ```
+
+    | Feature | Status |
+    |---------|--------|
+    | Bold    | ✅     |
+    | Code    | ✅     |
+
+    > Blockquotes can span
+    > multiple lines.
+
+    ---
+    1. First item
+    2. Second item
+
+    - [ ] Task one
+    - [x] Task two done
+    """
 }
 
-#Preview {
-    ContentView()
-}
+#Preview { ContentView() }
 
 private extension String {
     func completedForStreamingPreview() -> String {
-        let fenceCount = split(
-            separator: "\n",
-            omittingEmptySubsequences: false,
-        )
-        .count(where: {
-            $0.trimmingCharacters(in: .whitespaces).hasPrefix("```")
-        })
-
-        guard !fenceCount.isMultiple(of: 2) else {
-            return self
-        }
-        return self + "\n```"
+        let fences = split(separator: "\n", omittingEmptySubsequences: false)
+            .count(where: { $0.trimmingCharacters(in: .whitespaces).hasPrefix("```") })
+        return fences.isMultiple(of: 2) ? self : self + "\n```"
     }
 }

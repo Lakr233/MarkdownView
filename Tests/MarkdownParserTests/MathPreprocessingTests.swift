@@ -4,72 +4,38 @@ import Testing
 struct MathPreprocessingTests {
     @Test
     func `Inline dollar math splits text nodes`() throws {
-        let result = MarkdownParser().parse("Before $x+y$ after")
-        let paragraph = try #require(firstParagraph(in: result.document))
-
-        #expect(paragraph.count == 3)
-        #expect(paragraph.first == .text("Before "))
-        #expect(paragraph.last == .text(" after"))
-
-        guard case let .math(content, replacementIdentifier) = paragraph[1] else {
-            Issue.record("Expected middle inline node to be math")
-            return
-        }
-
-        #expect(content == "x+y")
-        #expect(replacementIdentifier == MarkdownParser.replacementText(for: .math, identifier: "0"))
+        let paragraph = try #require(MarkdownParser().parse("Before $x+y$ after").document.compactMap(\.paragraphContent).first)
+        let math = MarkdownInlineNode.math(content: "x+y", replacementIdentifier: MarkdownParser.replacementText(for: .math, identifier: "0"))
+        #expect(paragraph == [.text("Before "), math, .text(" after")])
     }
 
     @Test
     func `Fenced code blocks preserve math source text`() throws {
-        let markdown = """
-        ```latex
-        $$x+y$$
-        ```
-        """
-
-        let result = MarkdownParser().parse(markdown)
-        let codeBlock = try #require(firstCodeBlock(in: result.document))
-
-        #expect(codeBlock.content == "$$x+y$$\n")
-        #expect(!codeBlock.content.contains("md://content"))
+        let content = try #require(MarkdownParser().parse("```latex\n$$x+y$$\n```").document.compactMap(\.codeContent).first)
+        #expect(content == "$$x+y$$\n")
+        #expect(!content.contains("md://content"))
     }
 
     @Test
     func `Inline code spans preserve escaped math source text`() throws {
-        let result = MarkdownParser().parse("`\\(x\\)` and \\(y\\)")
-        let paragraph = try #require(firstParagraph(in: result.document))
+        let paragraph = try #require(MarkdownParser().parse("`\\(x\\)` and \\(y\\)").document.compactMap(\.paragraphContent).first)
+        #expect(paragraph.first == .code("\\(x\\)"))
+        #expect(mathContents(in: paragraph).contains("y"))
+    }
 
-        guard case let .code(codeContent) = paragraph.first else {
-            Issue.record("Expected the first inline node to remain code")
-            return
-        }
-
-        #expect(codeContent == "\\(x\\)")
-        #expect(!codeContent.contains("md://content"))
-        #expect(paragraph.contains { node in
-            if case let .math(content, _) = node {
-                return content == "y"
-            }
-            return false
+    @Test(arguments: [
+        "**Conclusion: shell mass \\\\(M_s\\\\) remains centered.**",
+        "_Inline math \\\\(x+y\\\\) should render._",
+        "~~Deprecated \\\\(x_0\\\\) notation~~",
+        "[equation \\\\(E=mc^2\\\\)](https://example.com)",
+        "_See **\\(a^2+b^2=c^2\\)** for the proof._",
+        "| Case | Value |\n| --- | --- |\n| A | **\\(M_s\\)** |",
+    ])
+    func `Inline math inside nested inline nodes and tables is recovered`(_ markdown: String) {
+        let inlines = allInlines(in: MarkdownParser().parse(markdown).document)
+        #expect(!inlines.contains {
+            if case let .code(content) = $0 { MarkdownParser.typeForReplacementText(content) == .math } else { false }
         })
+        #expect(!mathContents(in: inlines).isEmpty)
     }
-}
-
-private func firstParagraph(in blocks: [MarkdownBlockNode]) -> [MarkdownInlineNode]? {
-    for block in blocks {
-        if case let .paragraph(content) = block {
-            return content
-        }
-    }
-    return nil
-}
-
-private func firstCodeBlock(in blocks: [MarkdownBlockNode]) -> (language: String?, content: String)? {
-    for block in blocks {
-        if case let .codeBlock(language, content) = block {
-            return (language, content)
-        }
-    }
-    return nil
 }

@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		50A560892F2E68F800762F0F /* MarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = 50A560882F2E68F800762F0F /* MarkdownView */; };
 		50A560902F2E68F800762F0F /* WatchMarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = 50A560912F2E68F800762F0F /* WatchMarkdownView */; };
+		50A560952F2E68F800762F0F /* ExampleDocument.md in Resources */ = {isa = PBXBuildFile; fileRef = 50A560942F2E68F800762F0F /* ExampleDocument.md */; };
 		50F259092F5F143000DE874B /* ExampleWatch Watch App.app in Embed Watch Content */ = {isa = PBXBuildFile; fileRef = 50F259082F5F143000DE874B /* ExampleWatch Watch App.app */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		51A1000A2F90000100AAA001 /* MarkdownView in Frameworks */ = {isa = PBXBuildFile; productRef = 51A100082F90000100AAA001 /* MarkdownView */; };
 		51A1000B2F90000100AAA001 /* MarkdownParser in Frameworks */ = {isa = PBXBuildFile; productRef = 51A100092F90000100AAA001 /* MarkdownParser */; };
@@ -51,6 +52,7 @@
 
 /* Begin PBXFileReference section */
 		50A5607D2F2E687B00762F0F /* Example.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Example.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		50A560942F2E68F800762F0F /* ExampleDocument.md */ = {isa = PBXFileReference; lastKnownFileType = net.daringfireball.markdown; name = ExampleDocument.md; path = ../Tests/MarkdownViewTests/Fixtures/ExampleDocument.md; sourceTree = SOURCE_ROOT; };
 		50F259032F5F143000DE874B /* ExampleWatch.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ExampleWatch.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		50F259082F5F143000DE874B /* ExampleWatch Watch App.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = "ExampleWatch Watch App.app"; sourceTree = BUILT_PRODUCTS_DIR; };
 		51A100032F90000100AAA001 /* MarkdownViewCatalystTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MarkdownViewCatalystTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -77,8 +79,9 @@
 			isa = PBXFileSystemSynchronizedRootGroup;
 			exceptions = (
 			);
-			path = MarkdownViewCatalystTests;
-			sourceTree = "<group>";
+			name = MarkdownViewTests;
+			path = ../Tests/MarkdownViewTests;
+			sourceTree = SOURCE_ROOT;
 		};
 		52C100032F90000100AAA001 /* MarkdownViewCatalog */ = {
 			isa = PBXFileSystemSynchronizedRootGroup;
@@ -140,6 +143,7 @@
 			isa = PBXGroup;
 			children = (
 				50A5607E2F2E687B00762F0F /* Example */,
+				50A560942F2E68F800762F0F /* ExampleDocument.md */,
 				51A100042F90000100AAA001 /* MarkdownViewCatalystTests */,
 				52C100032F90000100AAA001 /* MarkdownViewCatalog */,
 				52C100042F90000100AAA001 /* CatalogIcon.icon */,
@@ -336,6 +340,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				50A560952F2E68F800762F0F /* ExampleDocument.md in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

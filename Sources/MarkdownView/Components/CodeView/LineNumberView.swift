@@ -1,212 +1,70 @@
-//
-//  Created by Lakr233 on 2025/1/22.
-//  Copyright (c) 2025 MarkdownView. All rights reserved.
-//
-
-import Litext
-
-final class LineNumberView: PlatformView {
-    #if canImport(UIKit)
-        typealias EdgeInsets = UIEdgeInsets
-        private static var defaultTextColor: PlatformColor {
-            .secondaryLabel
-        }
-    #elseif canImport(AppKit)
-        typealias EdgeInsets = NSEdgeInsets
-        private static var defaultTextColor: PlatformColor {
-            .secondaryLabelColor
-        }
-    #endif
-
-    var lineCount: Int = 1 {
-        didSet {
-            guard oldValue != lineCount else { return }
-            markNeedsDisplay()
-            invalidateSize()
-        }
+final class LineNumberView: FlippedView {
+    private struct Config: Equatable {
+        var lineCount = 1, contentHeight: CGFloat = 0, lineSpacing: CGFloat = 0
+        var font: PlatformFont = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        var textColor: PlatformColor = .defaultSecondaryLabel
+        var verticalPadding: CGFloat = CodeViewConfiguration.codePadding
+        var horizontalPadding: CGFloat = CodeViewConfiguration.lineNumberPadding
     }
 
-    var font: PlatformFont = .monospacedSystemFont(ofSize: 12, weight: .regular) {
-        didSet {
-            guard oldValue != font else { return }
-            markNeedsDisplay()
-            invalidateSize()
-        }
-    }
-
-    var textColor: PlatformColor = defaultTextColor {
-        didSet {
-            guard oldValue != textColor else { return }
-            markNeedsDisplay()
-        }
-    }
-
-    var padding: EdgeInsets = .init(top: 8, left: 8, bottom: 8, right: 8) {
-        didSet {
-            #if canImport(UIKit)
-                guard oldValue != padding else { return }
-            #elseif canImport(AppKit)
-                guard !NSEdgeInsetsEqual(oldValue, padding) else { return }
-            #endif
-            markNeedsDisplay()
-            invalidateSize()
-        }
-    }
-
-    /// The space between two lines of the code, which the text engine adds
-    /// after every line but the last.
-    var lineSpacing: CGFloat = 0 {
-        didSet {
-            guard oldValue != lineSpacing else { return }
-            markNeedsDisplay()
-        }
-    }
-
-    var contentHeight: CGFloat = 0 {
-        didSet {
-            guard oldValue != contentHeight else { return }
-            markNeedsDisplay()
-            invalidateSize()
-        }
-    }
+    private var config = Config()
+    private var cachedIntrinsicSize: CGSize?
+    var lineCount: Int { config.lineCount }
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        setupView()
+        setClearBackground()
+        #if canImport(UIKit)
+            isOpaque = false; contentMode = .redraw
+        #endif
     }
 
     @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    #if canImport(UIKit)
-        private func setupView() {
-            backgroundColor = .clear
-            isOpaque = false
-            contentMode = .redraw
-        }
-
-        override func draw(_ rect: CGRect) {
-            drawLineNumbers(in: rect)
-        }
-    #elseif canImport(AppKit)
-        override nonisolated var isFlipped: Bool {
-            true
-        }
-
-        private func setupView() {
-            wantsLayer = true
-            layer?.backgroundColor = NSColor.clear.cgColor
-        }
-
-        override func draw(_ dirtyRect: NSRect) {
-            drawLineNumbers(in: dirtyRect)
-        }
-    #endif
-
-    /// Measured once per change: layout asks for it several times a pass,
-    /// and every pass while a window resizes.
-    private var cachedIntrinsicSize: CGSize?
-
-    private func invalidateSize() {
-        cachedIntrinsicSize = nil
-        invalidateIntrinsicContentSize()
+    func configure(
+        lineCount: Int, contentHeight: CGFloat, lineSpacing: CGFloat, font: PlatformFont, textColor: PlatformColor,
+        verticalPadding: CGFloat = CodeViewConfiguration.codePadding, horizontalPadding: CGFloat = CodeViewConfiguration.lineNumberPadding,
+    ) {
+        let next = Config(
+            lineCount: lineCount, contentHeight: contentHeight, lineSpacing: lineSpacing, font: font,
+            textColor: textColor, verticalPadding: verticalPadding, horizontalPadding: horizontalPadding,
+        )
+        guard next != config else { return }
+        let sizeChanged = config.lineCount != next.lineCount || config.contentHeight != next.contentHeight
+            || config.font != next.font || config.verticalPadding != next.verticalPadding || config.horizontalPadding != next.horizontalPadding
+        config = next
+        markNeedsDisplay()
+        if sizeChanged { cachedIntrinsicSize = nil; invalidateIntrinsicContentSize() }
     }
 
     override var intrinsicContentSize: CGSize {
-        if let cachedIntrinsicSize {
-            return cachedIntrinsicSize
-        }
-        let maxLineNumber = max(lineCount, 1)
-        let numberString = "\(maxLineNumber)"
-        let textSize = numberString.size(withAttributes: [.font: font])
-
-        let size = CGSize(
-            width: textSize.width + padding.left + padding.right,
-            height: max(contentHeight + padding.top + padding.bottom, textSize.height + padding.top + padding.bottom),
-        )
+        if let cachedIntrinsicSize { return cachedIntrinsicSize }
+        let textSize = "\(max(config.lineCount, 1))".size(withAttributes: [.font: config.font])
+        let size = CGSize(width: textSize.width + config.horizontalPadding * 2, height: max(config.contentHeight, textSize.height) + config.verticalPadding * 2)
         cachedIntrinsicSize = size
         return size
     }
 
-    /// How far apart the code's lines sit. Every line but the last is
-    /// followed by `lineSpacing`, so it is not the content height shared out
-    /// evenly, which would spread the spacing over every line and let the
-    /// numbers drift off their lines down the block.
-    private var linePitch: CGFloat {
-        guard lineCount > 0 else { return 0 }
-        return (contentHeight + lineSpacing) / CGFloat(lineCount)
-    }
+    private var linePitch: CGFloat { config.lineCount > 0 ? (config.contentHeight + config.lineSpacing) / CGFloat(config.lineCount) : 0 }
+    func lineMidY(_ lineNumber: Int) -> CGFloat { config.verticalPadding + CGFloat(lineNumber - 1) * linePitch + (linePitch - config.lineSpacing) / 2 }
 
-    /// The vertical centre of the code line `lineNumber` (from 1), which its
-    /// number is centred on.
-    func lineMidY(_ lineNumber: Int) -> CGFloat {
+    /// Never clears the CGContext so snapshot/PDF/print contexts keep the code background beneath the gutter.
+    override func draw(_ rect: CGRect) {
         let pitch = linePitch
-        return padding.top + CGFloat(lineNumber - 1) * pitch + (pitch - lineSpacing) / 2
-    }
+        guard config.lineCount > 0, config.contentHeight > 0, pitch > 0 else { return }
+        let first = max(1, Int(floor((rect.minY - config.verticalPadding) / pitch)))
+        let last = min(config.lineCount, Int(ceil((rect.maxY - config.verticalPadding) / pitch)) + 1)
+        guard first <= last else { return }
 
-    /// Draws the numbers of the lines that cross `rect`, and nothing else.
-    ///
-    /// The view is transparent and the system clears its own backing before
-    /// drawing, so it must not clear the context itself: drawn into a shared
-    /// context, as a snapshot, PDF or print is, a clear punches through the
-    /// code block's background and leaves the gutter black.
-    private func drawLineNumbers(in rect: CGRect) {
-        guard lineCount > 0, contentHeight > 0 else { return }
-
-        let textAttributes: [NSAttributedString.Key: Any] = [
-            .font: font,
-            .foregroundColor: textColor,
-        ]
-
-        let pitch = linePitch
-        guard pitch > 0 else { return }
-
-        let firstLine = max(1, Int(floor((rect.minY - padding.top) / pitch)))
-        let lastLine = min(lineCount, Int(ceil((rect.maxY - padding.top) / pitch)) + 1)
-        guard firstLine <= lastLine else { return }
-
-        let textHeight = "0".size(withAttributes: textAttributes).height
-        var digitCount = 0
-        var textWidth: CGFloat = 0
-
-        for lineNumber in firstLine ... lastLine {
-            let numberString = "\(lineNumber)"
-            if numberString.count != digitCount {
-                digitCount = numberString.count
-                textWidth = numberString.size(withAttributes: textAttributes).width
-            }
-
-            let x = bounds.width - padding.right - textWidth
-            let y = lineMidY(lineNumber) - textHeight / 2
-
-            let textRect = CGRect(
-                x: x,
-                y: y,
-                width: textWidth,
-                height: textHeight,
-            )
-
-            numberString.draw(in: textRect, withAttributes: textAttributes)
+        let attributes: [NSAttributedString.Key: Any] = [.font: config.font, .foregroundColor: config.textColor]
+        let textHeight = "0".size(withAttributes: attributes).height
+        var digitCount = 0, textWidth: CGFloat = 0
+        for lineNumber in first ... last {
+            let str = "\(lineNumber)"
+            if str.count != digitCount { digitCount = str.count; textWidth = str.size(withAttributes: attributes).width }
+            let rect = CGRect(x: bounds.width - config.horizontalPadding - textWidth, y: lineMidY(lineNumber) - textHeight / 2, width: textWidth, height: textHeight)
+            str.draw(in: rect, withAttributes: attributes)
         }
-    }
-
-    func configure(
-        lineCount: Int,
-        contentHeight: CGFloat,
-        lineSpacing: CGFloat,
-        font: PlatformFont,
-        textColor: PlatformColor,
-    ) {
-        self.lineCount = lineCount
-        self.lineSpacing = lineSpacing
-        self.contentHeight = contentHeight
-        self.font = font
-        self.textColor = textColor
-    }
-
-    func updateForContent(_ content: String) {
-        lineCount = CodeViewConfiguration.lineCount(in: content)
     }
 }

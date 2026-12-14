@@ -1,254 +1,114 @@
 import Foundation
 
-/// Hand-written matchers for the two math patterns the parser used to run
-/// through `NSRegularExpression`. Each returns what that regex's
-/// `matches(in:range:)` returned over the whole text, in UTF-16 offsets, and
-/// `MathDelimiterScannerTests` checks that against the regex itself.
-///
-/// The regex engine walks code points, but every delimiter here is ASCII and
-/// never sits inside a surrogate pair, so walking UTF-16 units finds the same
-/// positions.
+@inline(__always)
+func u16(_ scalar: Unicode.Scalar) -> UInt16 { UInt16(scalar.value) }
+
+/// Hand-written UTF-16 matchers matching the reference math regexes over
+/// `NSString` ranges (verified by `MathDelimiterScannerTests`).
 enum MathDelimiterScanner {
     struct Match: Equatable {
-        /// The whole match, delimiters included.
         let range: NSRange
-        /// The math between the delimiters.
         let contentRange: NSRange
     }
 
-    /// Matches of the document-level pattern, tried in this order at each
-    /// position:
-    ///
-    ///     \$\$([\s\S]*?)\$\$
-    ///     \\\\\[([\s\S]*?)\\\\\]
-    ///     \\\\\(([\s\S]*?)\\\\\)
-    ///     \\\[([\s\S]*?)\\\]
-    ///     \\\(([^`\n]*?)\\\)
     static func delimitedMath(in units: [UInt16]) -> [Match] {
         var matches: [Match] = []
-        var closers = CloserCache()
-        var index = 0
-        let count = units.count
-        while index + 1 < count {
-            let match: Match? = switch (units[index], units[index + 1]) {
+        var dollars = CloserSlot(), bs2Bracket = CloserSlot(), bs2Paren = CloserSlot(), bsBracket = CloserSlot()
+        let dollar = u16("$"), bs = u16("\\"), openB = u16("["), closeB = u16("]")
+        let openP = u16("("), closeP = u16(")"), bt = u16("`")
+        var i = 0
+        while i + 1 < units.count {
+            let match: Match? = switch (units[i], units[i + 1]) {
             case (dollar, dollar):
-                closers.closer(.dollars, from: index + 2, in: units).map {
-                    Match(index, contentStart: index + 2, contentEnd: $0, closerLength: 2)
-                }
-            case (backslash, backslash) where index + 2 < count && units[index + 2] == openBracket:
-                closers.closer(.doubleBackslashBracket, from: index + 3, in: units).map {
-                    Match(index, contentStart: index + 3, contentEnd: $0, closerLength: 3)
-                }
-            case (backslash, backslash) where index + 2 < count && units[index + 2] == openParen:
-                closers.closer(.doubleBackslashParen, from: index + 3, in: units).map {
-                    Match(index, contentStart: index + 3, contentEnd: $0, closerLength: 3)
-                }
-            case (backslash, openBracket):
-                closers.closer(.backslashBracket, from: index + 2, in: units).map {
-                    Match(index, contentStart: index + 2, contentEnd: $0, closerLength: 2)
-                }
-            case (backslash, openParen):
-                singleLineParenCloser(from: index + 2, in: units).map {
-                    Match(index, contentStart: index + 2, contentEnd: $0, closerLength: 2)
-                }
-            default:
-                nil
+                dollars.next(dollar, dollar, from: i + 2, in: units).map { Match(i, i + 2, $0, 2) }
+            case (bs, bs) where i + 2 < units.count && units[i + 2] == openB:
+                bs2Bracket.next(bs, bs, closeB, from: i + 3, in: units).map { Match(i, i + 3, $0, 3) }
+            case (bs, bs) where i + 2 < units.count && units[i + 2] == openP:
+                bs2Paren.next(bs, bs, closeP, from: i + 3, in: units).map { Match(i, i + 3, $0, 3) }
+            case (bs, openB):
+                bsBracket.next(bs, closeB, from: i + 2, in: units).map { Match(i, i + 2, $0, 2) }
+            case (bs, openP):
+                parenCloser(from: i + 2, allowEmpty: true, stopOn: bt, in: units).map { Match(i, i + 2, $0, 2) }
+            default: nil
             }
-            if let match {
-                matches.append(match)
-                index = match.range.location + match.range.length
-            } else {
-                index += 1
-            }
+            if let match { matches.append(match); i = match.range.location + match.range.length } else { i += 1 }
         }
         return matches
     }
 
-    /// Matches of the pattern run on each text node, tried in this order at
-    /// each position:
-    ///
-    ///     \\\(([^\r\n]+?)\\\)
-    ///     (?<![\d$])\$(?=\S)([^\r\n$]+?)(?<=\S)\$(?!\d)
     static func inlineMath(in units: [UInt16]) -> [Match] {
-        var matches: [Match] = []
-        var index = 0
-        let count = units.count
-        while index + 1 < count {
-            let match: Match? = switch units[index] {
-            case backslash where units[index + 1] == openParen:
-                inlineParenCloser(from: index + 2, in: units).map {
-                    Match(index, contentStart: index + 2, contentEnd: $0, closerLength: 2)
-                }
-            case dollar:
-                inlineDollarCloser(opener: index, in: units).map {
-                    Match(index, contentStart: index + 1, contentEnd: $0, closerLength: 1)
-                }
-            default:
-                nil
+        var matches: [Match] = [], i = 0
+        while i + 1 < units.count {
+            let match: Match? = switch units[i] {
+            case u16("\\") where units[i + 1] == u16("("):
+                parenCloser(from: i + 2, allowEmpty: false, stopOn: u16("\r"), in: units).map { Match(i, i + 2, $0, 2) }
+            case u16("$"):
+                inlineDollarCloser(opener: i, in: units).map { Match(i, i + 1, $0, 1) }
+            default: nil
             }
-            if let match {
-                matches.append(match)
-                index = match.range.location + match.range.length
-            } else {
-                index += 1
-            }
+            if let match { matches.append(match); i = match.range.location + match.range.length } else { i += 1 }
         }
         return matches
     }
 }
 
-private let dollar = UInt16(UInt8(ascii: "$"))
-private let backslash = UInt16(UInt8(ascii: "\\"))
-private let openBracket = UInt16(UInt8(ascii: "["))
-private let closeBracket = UInt16(UInt8(ascii: "]"))
-private let openParen = UInt16(UInt8(ascii: "("))
-private let closeParen = UInt16(UInt8(ascii: ")"))
-private let backtick = UInt16(UInt8(ascii: "`"))
-private let lineFeed = UInt16(UInt8(ascii: "\n"))
-private let carriageReturn = UInt16(UInt8(ascii: "\r"))
-
 private extension MathDelimiterScanner.Match {
-    init(_ start: Int, contentStart: Int, contentEnd: Int, closerLength: Int) {
+    init(_ start: Int, _ contentStart: Int, _ contentEnd: Int, _ closerLength: Int) {
         range = NSRange(location: start, length: contentEnd + closerLength - start)
         contentRange = NSRange(location: contentStart, length: contentEnd - contentStart)
     }
 }
 
-/// The closers whose content may span anything, so the earliest one at or
-/// after a position is all that matters.
-private enum Closer: CaseIterable {
-    case dollars
-    case doubleBackslashBracket
-    case doubleBackslashParen
-    case backslashBracket
+private struct CloserSlot {
+    private var start = Int.max
+    private var found: Int?
 
-    var units: [UInt16] {
-        switch self {
-        case .dollars: [dollar, dollar]
-        case .doubleBackslashBracket: [backslash, backslash, closeBracket]
-        case .doubleBackslashParen: [backslash, backslash, closeParen]
-        case .backslashBracket: [backslash, closeBracket]
+    mutating func next(_ a: UInt16, _ b: UInt16, _ c: UInt16 = 0, from pos: Int, in units: [UInt16]) -> Int? {
+        if start <= pos {
+            guard let found else { return nil }
+            if found >= pos { return found }
         }
+        let last = units.count - (c == 0 ? 2 : 3)
+        var i = pos, hit: Int?
+        while i <= last {
+            if units[i] == a, units[i + 1] == b, c == 0 || units[i + 2] == c { hit = i; break }
+            i += 1
+        }
+        start = pos; found = hit
+        return hit
     }
 }
 
-/// Remembers each closer search, so an opener that never closes costs one
-/// scan to the end instead of one per later opener.
-private struct CloserCache {
-    /// For each closer: where a search began and the earliest closer found
-    /// from there, or nil when there was none.
-    private var searches: [Closer: (start: Int, found: Int?)] = [:]
-
-    mutating func closer(_ closer: Closer, from start: Int, in units: [UInt16]) -> Int? {
-        // No closer lies between a past search's start and what it found, so
-        // its answer holds for any start in that span, or past it when it
-        // found none.
-        if let search = searches[closer], search.start <= start {
-            if let found = search.found {
-                if found >= start {
-                    return found
-                }
-            } else {
-                return nil
-            }
-        }
-        let found = firstOccurrence(of: closer.units, from: start, in: units)
-        searches[closer] = (start, found)
-        return found
-    }
-
-    private func firstOccurrence(of needle: [UInt16], from start: Int, in units: [UInt16]) -> Int? {
-        var index = start
-        let last = units.count - needle.count
-        while index <= last {
-            if units[index] == needle[0] {
-                var offset = 1
-                while offset < needle.count, units[index + offset] == needle[offset] {
-                    offset += 1
-                }
-                if offset == needle.count {
-                    return index
-                }
-            }
-            index += 1
-        }
-        return nil
-    }
-}
-
-/// `\)` after `start`, the content between holding no backtick or newline.
-private func singleLineParenCloser(from start: Int, in units: [UInt16]) -> Int? {
-    var index = start
-    while index + 1 < units.count {
-        if units[index] == backslash, units[index + 1] == closeParen {
-            return index
-        }
-        if units[index] == backtick || units[index] == lineFeed {
-            return nil
-        }
-        index += 1
+private func parenCloser(from start: Int, allowEmpty: Bool, stopOn forbidden: UInt16, in units: [UInt16]) -> Int? {
+    var i = start
+    while i + 1 < units.count {
+        if allowEmpty || i > start, units[i] == u16("\\"), units[i + 1] == u16(")") { return i }
+        if units[i] == forbidden || units[i] == u16("\n") { return nil }
+        i += 1
     }
     return nil
 }
 
-/// `\)` after at least one unit past `start`, with no line break between.
-private func inlineParenCloser(from start: Int, in units: [UInt16]) -> Int? {
-    var index = start
-    while index < units.count {
-        if index > start, index + 1 < units.count, units[index] == backslash, units[index + 1] == closeParen {
-            return index
-        }
-        if units[index] == carriageReturn || units[index] == lineFeed {
-            return nil
-        }
-        index += 1
-    }
-    return nil
-}
-
-/// The closing `$` for an opener at `opener`: the next `$` on the line, with
-/// non-space on both inner sides and no digit on either outer side.
 private func inlineDollarCloser(opener: Int, in units: [UInt16]) -> Int? {
-    if let previous = scalar(endingAt: opener, in: units),
-       previous == "$" || isRegexDigit(previous)
-    {
-        return nil
-    }
-    guard let first = scalar(startingAt: opener + 1, in: units), !isRegexWhitespace(first) else {
-        return nil
-    }
-    var index = opener + 1
-    while index < units.count {
-        switch units[index] {
-        case carriageReturn, lineFeed:
-            return nil
-        case dollar:
-            guard index > opener + 1,
-                  let last = scalar(endingAt: index, in: units), !isRegexWhitespace(last)
-            else { return nil }
-            if let next = scalar(startingAt: index + 1, in: units), isRegexDigit(next) {
-                return nil
-            }
-            return index
-        default:
-            index += 1
+    if let prev = scalar(endingAt: opener, in: units), prev == "$" || isRegexDigit(prev) { return nil }
+    guard let first = scalar(startingAt: opener + 1, in: units), !isRegexWhitespace(first) else { return nil }
+    var i = opener + 1
+    while i < units.count {
+        switch units[i] {
+        case u16("\r"), u16("\n"): return nil
+        case u16("$"):
+            guard i > opener + 1, let last = scalar(endingAt: i, in: units), !isRegexWhitespace(last) else { return nil }
+            if let next = scalar(startingAt: i + 1, in: units), isRegexDigit(next) { return nil }
+            return i
+        default: i += 1
         }
     }
     return nil
 }
 
-/// `\d`: a decimal digit in any script.
-func isRegexDigit(_ scalar: Unicode.Scalar) -> Bool {
-    scalar.properties.generalCategory == .decimalNumber
-}
+func isRegexDigit(_ scalar: Unicode.Scalar) -> Bool { scalar.properties.generalCategory == .decimalNumber }
+func isRegexWhitespace(_ scalar: Unicode.Scalar) -> Bool { scalar.properties.isWhitespace }
 
-/// `\s`, which ICU defines by the Unicode White_Space property.
-func isRegexWhitespace(_ scalar: Unicode.Scalar) -> Bool {
-    scalar.properties.isWhitespace
-}
-
-/// The code point that ends just before `index`; a lone surrogate reads as a
-/// replacement character, which is neither a digit nor white space.
 private func scalar(endingAt index: Int, in units: [UInt16]) -> Unicode.Scalar? {
     guard index > 0 else { return nil }
     let unit = units[index - 1]
@@ -258,8 +118,6 @@ private func scalar(endingAt index: Int, in units: [UInt16]) -> Unicode.Scalar? 
     return Unicode.Scalar(unit) ?? "\u{FFFD}"
 }
 
-/// The code point that starts at `index`; a lone surrogate reads as a
-/// replacement character, which is neither a digit nor white space.
 private func scalar(startingAt index: Int, in units: [UInt16]) -> Unicode.Scalar? {
     guard index < units.count else { return nil }
     let unit = units[index]

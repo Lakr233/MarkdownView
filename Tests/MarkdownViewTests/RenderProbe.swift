@@ -1,5 +1,9 @@
+import CoreText
+import Foundation
+import Litext
 import MarkdownParser
 @testable import MarkdownView
+import SwiftUI
 import Testing
 
 #if canImport(UIKit)
@@ -8,215 +12,215 @@ import Testing
     import AppKit
 #endif
 
-/// Shared probing for the tests that guard the rendering pipeline.
-///
-/// The pipeline caches and rebuilds a lot, and is about to cache and rebuild
-/// differently. So these look at what a reader is left with — the text, the
-/// attributes carrying its appearance, the views that were placed — and never
-/// at how the builder arrived there.
-enum RenderProbe {
-    /// Attributes whose value means the same thing across two separate builds.
-    static let valueAttributes: [NSAttributedString.Key] = [
-        .font,
-        .foregroundColor,
-        .backgroundColor,
-        .paragraphStyle,
-        .link,
-        .underlineStyle,
-        .strikethroughStyle,
-        .coreTextLanguage,
-    ]
+private final class RenderProbeBundleToken {}
 
-    /// Attributes holding an object that is a new instance on every build by
-    /// design — a pooled view, an attachment, a drawing callback. Where they sit
-    /// can be compared; what they are cannot.
-    static let identityAttributes: [NSAttributedString.Key] = [
-        .contextView,
-        .litextAttachment,
-        .litextLineDrawingAction,
-        .blockquoteGroup,
+struct GlyphShape: Equatable {
+    var glyphs: [CGGlyph] = [], fonts: [String] = [], advances: [CGFloat] = []
+}
+
+@MainActor
+final class HostedSwiftUI<Content: View> {
+    #if canImport(UIKit)
+        let window: UIWindow
+        let controller: UIHostingController<Content>
+
+        init(_ rootView: Content, size: CGSize, makeKey: Bool = false) {
+            controller = UIHostingController(rootView: rootView)
+            let scene = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first
+            window = scene.map { UIWindow(windowScene: $0) } ?? UIWindow()
+            window.frame = CGRect(origin: .zero, size: size)
+            window.rootViewController = controller
+            if makeKey { window.makeKeyAndVisible() } else { window.isHidden = false }
+            layout()
+        }
+
+        var rootView: Content { get { controller.rootView } set { controller.rootView = newValue } }
+        var rootPlatformView: PlatformView { controller.view }
+        func resize(to size: CGSize) { window.frame = CGRect(origin: .zero, size: size); layout() }
+        func layout() { window.layoutIfNeeded(); controller.view.layoutIfNeeded() }
+        func close() { window.isHidden = true }
+    #elseif canImport(AppKit)
+        let window: NSWindow
+        let host: NSHostingView<Content>
+
+        init(_ rootView: Content, size: CGSize, makeKey _: Bool = false) {
+            window = NSWindow(contentRect: CGRect(origin: .zero, size: size), styleMask: [.titled, .resizable], backing: .buffered, defer: true)
+            host = NSHostingView(rootView: rootView)
+            window.contentView = host
+            layout()
+        }
+
+        var rootView: Content { get { host.rootView } set { host.rootView = newValue } }
+        var rootPlatformView: PlatformView { host }
+        func resize(to size: CGSize) { window.setContentSize(size); layout() }
+        func layout() { host.layoutSubtreeIfNeeded() }
+        func close() {}
+    #endif
+}
+
+enum RenderProbe {
+    nonisolated static let valueAttributes: [NSAttributedString.Key] = [
+        .font, .foregroundColor, .backgroundColor, .paragraphStyle,
+        .link, .underlineStyle, .strikethroughStyle, .coreTextLanguage,
+    ]
+    nonisolated static let identityAttributes: [NSAttributedString.Key] = [
+        .contextView, .litextAttachment, .litextLineDrawingAction, .blockquoteGroup,
     ]
 
     @MainActor
-    static func content(
-        _ markdown: String,
-        theme: MarkdownTheme = .default,
-        locale: Locale = .init(identifier: "en_US"),
-    ) -> MarkdownContent {
-        .init(
-            parserResult: MarkdownParser().parse(markdown),
-            theme: theme,
-            locale: locale,
-        )
+    static func content(_ markdown: String, theme: MarkdownTheme = .default, locale: Locale = .init(identifier: "en_US"), isStreaming: Bool = false) -> MarkdownContent {
+        .init(parserResult: MarkdownParser().parse(markdown, isStreaming: isStreaming), theme: theme, locale: locale)
     }
 
-    /// A view showing `markdown`, sized and laid out at `width`.
     @MainActor
-    static func view(
-        _ markdown: String,
-        width: CGFloat = 480,
-        theme: MarkdownTheme = .default,
-        locale: Locale = .init(identifier: "en_US"),
-    ) -> MarkdownTextView {
+    static func view(_ markdown: String, width: CGFloat = 480, theme: MarkdownTheme = .default, locale: Locale = .init(identifier: "en_US")) -> MarkdownTextView {
         let view = MarkdownTextView()
         view.theme = theme
         show(markdown, in: view, width: width, theme: theme, locale: locale)
         return view
     }
 
-    /// Puts `markdown` into an existing view and returns the document it built.
-    ///
-    /// Reusing a view is the point of most of these tests: pooled code and table
-    /// views, cached inline text and stashed layout all only misbehave on the
-    /// second pass through the same view.
     @MainActor
     @discardableResult
-    static func show(
-        _ markdown: String,
-        in view: MarkdownTextView,
-        width: CGFloat = 480,
-        theme: MarkdownTheme = .default,
-        locale: Locale = .init(identifier: "en_US"),
-    ) -> NSAttributedString {
+    static func show(_ markdown: String, in view: MarkdownTextView, width: CGFloat = 480, theme: MarkdownTheme = .default, locale: Locale = .init(identifier: "en_US")) -> NSAttributedString {
         view.setContentImmediately(content(markdown, theme: theme, locale: locale))
-        view.frame = .init(
-            x: 0,
-            y: 0,
-            width: width,
-            height: view.boundingSize(for: width).height,
-        )
+        view.frame = CGRect(x: 0, y: 0, width: width, height: view.boundingSize(for: width).height)
         layout(view)
         return view.textLabelView.attributedText
     }
 
     @MainActor
-    static func layout(_ view: MarkdownTextView) {
-        #if canImport(UIKit)
-            view.setNeedsLayout()
-            view.layoutIfNeeded()
-        #elseif canImport(AppKit)
-            view.needsLayout = true
-            view.layoutSubtreeIfNeeded()
-        #endif
+    static func layout(_ view: PlatformView) { view.markNeedsLayout(); view.layoutNow() }
+
+    @MainActor
+    static func hostInWindow<Content: View>(_ rootView: Content, size: CGSize = CGSize(width: 480, height: 600), makeKey: Bool = false) -> HostedSwiftUI<Content> {
+        HostedSwiftUI(rootView, size: size, makeKey: makeKey)
     }
 
-    /// One line per attribute run, plus the text itself.
-    ///
-    /// Comparing digests rather than the attributed strings themselves keeps a
-    /// failure readable: the first differing line names the attribute, where it
-    /// starts and what it became.
+    static func fixture(_ name: String) throws -> String {
+        #if SWIFT_PACKAGE
+            let bundle = Bundle.module
+        #else
+            let bundle = Bundle(for: RenderProbeBundleToken.self)
+        #endif
+        let url = try #require(bundle.url(forResource: name, withExtension: "md") ?? bundle.url(forResource: name, withExtension: "md", subdirectory: "Fixtures"))
+        return try String(contentsOf: url, encoding: .utf8)
+    }
+
+    static func prefixes(of document: String, step: Int) -> [String] {
+        let chars = Array(document)
+        return stride(from: step, to: chars.count, by: step).map { String(chars[0 ..< $0]) } + [document]
+    }
+
+    static func tableMarkdown(rows: Int, columns: Int = 2, alignment: String? = nil) -> String {
+        var out = "| " + (1 ... columns).map { "H\($0)" }.joined(separator: " | ") + " |\n"
+        out += (alignment ?? ("|" + String(repeating: " - |", count: columns))) + "\n"
+        for row in 0 ..< rows { out += "| " + (1 ... columns).map { "r\(row + 1)c\($0)" }.joined(separator: " | ") + " |\n" }
+        return out
+    }
+
     @MainActor
     static func digest(_ text: NSAttributedString) -> [String] {
         var lines = ["string: \(text.string)"]
         let whole = NSRange(location: 0, length: text.length)
         for key in valueAttributes {
             text.enumerateAttribute(key, in: whole, options: []) { value, range, _ in
-                guard let value else { return }
-                lines.append("\(key.rawValue)@\(range.location)+\(range.length) = \(describe(value))")
+                if let value { lines.append("\(key.rawValue)@\(range.location)+\(range.length) = \(describe(value))") }
             }
         }
         for key in identityAttributes {
             text.enumerateAttribute(key, in: whole, options: []) { value, range, _ in
-                guard value != nil else { return }
-                lines.append("\(key.rawValue)@\(range.location)+\(range.length) present")
+                if value != nil { lines.append("\(key.rawValue)@\(range.location)+\(range.length) present") }
             }
         }
         return lines
     }
 
-    /// The first line on which two digests part ways, for a failure message.
     static func firstDifference(_ lhs: [String], _ rhs: [String]) -> String {
         for (index, line) in lhs.enumerated() {
             guard index < rhs.count else { return "missing: \(line)" }
-            if line != rhs[index] {
-                return "\(line)\n  vs\n\(rhs[index])"
-            }
+            if line != rhs[index] { return "\(line)\n  vs\n\(rhs[index])" }
         }
-        if rhs.count > lhs.count {
-            return "extra: \(rhs[lhs.count])"
-        }
-        return "identical"
+        return rhs.count > lhs.count ? "extra: \(rhs[lhs.count])" : "identical"
     }
 
-    /// Every attachment's stand-in text, in document order.
-    ///
-    /// A drawn block — a list marker, a code block, a table — is one replacement
-    /// character in the text, and the attachment is the only place the thing it
-    /// stands for can be read back.
+    @MainActor
+    static func expectEqualDigest(_ lhs: NSAttributedString, _ rhs: NSAttributedString, sourceLocation: SourceLocation = #_sourceLocation) {
+        let left = digest(lhs), right = digest(rhs)
+        #expect(left == right, "\(firstDifference(left, right))", sourceLocation: sourceLocation)
+    }
+
+    @MainActor
+    static func expectFixedAttributes(_ text: NSAttributedString, sourceLocation: SourceLocation = #_sourceLocation) throws {
+        let swept = try #require(text.mutableCopy() as? NSMutableAttributedString, sourceLocation: sourceLocation)
+        swept.fixAttributes(in: NSRange(location: 0, length: swept.length))
+        expectEqualDigest(text, swept, sourceLocation: sourceLocation)
+    }
+
+    @MainActor
+    static func expectOrderedBlocks(in view: MarkdownTextView, context: String, sourceLocation: SourceLocation = #_sourceLocation) {
+        let boxes = view.verticalLayoutBoxes()
+        for (previous, current) in zip(boxes, boxes.dropFirst()) {
+            #expect(current.frame.minY >= previous.frame.maxY - 0.5, "\(current.label) at \(current.frame) overlaps \(previous.label) at \(previous.frame) — \(context)", sourceLocation: sourceLocation)
+        }
+    }
+
     @MainActor
     static func attachmentTexts(in text: NSAttributedString) -> [String] {
-        var result: [String] = []
-        text.enumerateAttribute(
-            .litextAttachment,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, _, _ in
-            guard let attachment = value as? TextLabel.Attachment else { return }
-            result.append(attachment.attributedStringRepresentation().string)
+        text.attributeRuns(for: .litextAttachment, as: TextLabel.Attachment.self).map { $0.value.attributedStringRepresentation().string }
+    }
+
+    @MainActor
+    static func attribute<T>(_ key: NSAttributedString.Key, at needle: String, in text: NSAttributedString) -> T? {
+        let range = (text.string as NSString).range(of: needle)
+        return range.location == NSNotFound ? nil : text.attribute(key, at: range.location, effectiveRange: nil) as? T
+    }
+
+    @MainActor static func paragraphStyle(at needle: String, in text: NSAttributedString) -> NSParagraphStyle? { attribute(.paragraphStyle, at: needle, in: text) }
+    @MainActor static func font(at needle: String, in text: NSAttributedString) -> PlatformFont? { attribute(.font, at: needle, in: text) }
+    @MainActor static func color(at needle: String, in text: NSAttributedString) -> PlatformColor? { attribute(.foregroundColor, at: needle, in: text) }
+    @MainActor static func language(at needle: String, in text: NSAttributedString) -> String? { attribute(.coreTextLanguage, at: needle, in: text) }
+    @MainActor static func languages(in text: NSAttributedString) -> Set<String> { Set(text.attributeRuns(for: .coreTextLanguage, as: String.self).map(\.value)) }
+
+    @MainActor
+    static func distinctColors(in codeView: CodeView) -> Set<String> {
+        Set(codeView.textView.attributedText.attributeRuns(for: .foregroundColor, as: PlatformColor.self).map { String(describing: $0.value) })
+    }
+
+    @MainActor
+    static func reservedHeight(for contextView: PlatformView, in text: NSAttributedString) -> CGFloat? {
+        guard let hit = text.attributeRuns(for: .contextView, as: PlatformView.self).first(where: { $0.value === contextView }) else { return nil }
+        return (text.attribute(.paragraphStyle, at: hit.range.location, effectiveRange: nil) as? NSParagraphStyle)?.minimumLineHeight
+    }
+
+    @MainActor
+    static func shape(of text: NSAttributedString) -> GlyphShape {
+        var result = GlyphShape()
+        for run in CTLineCreateWithAttributedString(text).glyphRuns() {
+            let count = CTRunGetGlyphCount(run), range = CFRange(location: 0, length: count)
+            var glyphs = [CGGlyph](repeating: 0, count: count), advances = [CGSize](repeating: .zero, count: count)
+            CTRunGetGlyphs(run, range, &glyphs)
+            CTRunGetAdvances(run, range, &advances)
+            let font = (CTRunGetAttributes(run) as NSDictionary)[kCTFontAttributeName] as! CTFont
+            result.glyphs += glyphs
+            result.fonts += Array(repeating: CTFontCopyPostScriptName(font) as String, count: count)
+            result.advances += advances.map(\.width)
         }
         return result
     }
 
-    /// The paragraph style in force at the first occurrence of `needle`.
-    @MainActor
-    static func paragraphStyle(at needle: String, in text: NSAttributedString) -> NSParagraphStyle? {
-        let range = (text.string as NSString).range(of: needle)
-        guard range.location != NSNotFound else { return nil }
-        return text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil) as? NSParagraphStyle
-    }
-
-    /// The font in force at the first occurrence of `needle`.
-    @MainActor
-    static func font(at needle: String, in text: NSAttributedString) -> PlatformFont? {
-        let range = (text.string as NSString).range(of: needle)
-        guard range.location != NSNotFound else { return nil }
-        return text.attribute(.font, at: range.location, effectiveRange: nil) as? PlatformFont
-    }
-
-    /// The foreground color in force at the first occurrence of `needle`.
-    @MainActor
-    static func color(at needle: String, in text: NSAttributedString) -> PlatformColor? {
-        let range = (text.string as NSString).range(of: needle)
-        guard range.location != NSNotFound else { return nil }
-        return text.attribute(.foregroundColor, at: range.location, effectiveRange: nil) as? PlatformColor
-    }
-
-    /// The CoreText language in force at the first occurrence of `needle`.
-    @MainActor
-    static func language(at needle: String, in text: NSAttributedString) -> String? {
-        let range = (text.string as NSString).range(of: needle)
-        guard range.location != NSNotFound else { return nil }
-        return text.attribute(.coreTextLanguage, at: range.location, effectiveRange: nil) as? String
-    }
-
     private static func describe(_ value: Any) -> String {
-        if let font = value as? PlatformFont {
-            return "\(font.fontName) \(String(format: "%.2f", font.pointSize))"
-        }
+        if let font = value as? PlatformFont { return "\(font.fontName) \(String(format: "%.2f", font.pointSize))" }
         if let style = value as? NSParagraphStyle {
-            // Spelled out field by field: `description` carries defaults that
-            // differ between platforms and would make the digest untransferable.
-            let metrics = [
-                style.firstLineHeadIndent,
-                style.headIndent,
-                style.tailIndent,
-                style.paragraphSpacing,
-                style.paragraphSpacingBefore,
-                style.lineSpacing,
-                style.minimumLineHeight,
-            ].map { String(format: "%.2f", $0) }.joined(separator: ",")
-            return "\(metrics) align=\(style.alignment.rawValue)"
+            let m = [style.firstLineHeadIndent, style.headIndent, style.tailIndent, style.paragraphSpacing, style.paragraphSpacingBefore, style.lineSpacing, style.minimumLineHeight]
+            return "\(m.map { String(format: "%.2f", $0) }.joined(separator: ",")) align=\(style.alignment.rawValue)"
         }
         return String(describing: value)
     }
 }
 
-/// A document exercising every block kind, in a mix of scripts.
-///
-/// Perf work on the builder tends to break the blocks it did not have in mind,
-/// so the tests that compare whole documents all run against this one.
 enum RenderProbeDocument {
-    static let everything = """
+    nonisolated static let everything = """
     # 标题 Heading One
 
     一段中文 paragraph with **bold**, *emphasis*, `inline code`, \
@@ -251,12 +255,74 @@ enum RenderProbeDocument {
 
     最后一段 trailing paragraph.
     """
+
+    nonisolated static let mixed = """
+    Intro paragraph before anything else.
+
+    ```swift
+    let first = 1
+    print(first)
+    ```
+
+    | Name | Value |
+    | :-- | --: |
+    | alpha | 1 |
+    | beta | 2 |
+
+    Middle.
+
+    A paragraph between the blocks, with `inline code`.
+
+    ```python
+    second = 2
+    ```
+
+    | A | B | C |
+    | - | - | - |
+    | x | y | z |
+
+    Closing words.
+    """
 }
 
-/// A table's cells row by row, from each column's cells top to bottom.
-func rowByRow<Cell>(_ columns: [[Cell]]) -> [Cell] {
-    let rowCount = columns.map(\.count).max() ?? 0
-    return (0 ..< rowCount).flatMap { row in
-        columns.compactMap { $0[safe: row] }
+extension PlatformView {
+    @MainActor func firstDescendant<T: PlatformView>(of _: T.Type = T.self) -> T? { descendants(of: T.self).first }
+
+    @MainActor
+    func descendants<T: PlatformView>(of _: T.Type = T.self) -> [T] {
+        var found: [T] = [], queue: [PlatformView] = [self], head = 0
+        while head < queue.count {
+            let current = queue[head]; head += 1
+            if let match = current as? T { found.append(match) }
+            queue.append(contentsOf: current.subviews)
+        }
+        return found
+    }
+
+    @MainActor func flushLayout() { layoutNow() }
+}
+
+extension MarkdownTextView {
+    @MainActor var codeViews: [CodeView] { contextViews.compactMap { $0 as? CodeView } }
+    @MainActor var tableViews: [TableView] { contextViews.compactMap { $0 as? TableView } }
+    @MainActor var firstCodeView: CodeView? { codeViews.first }
+    @MainActor var firstTableView: TableView? { tableViews.first }
+
+    @MainActor
+    func copiedText() -> String? {
+        textLabelView.selectAll()
+        defer { textLabelView.clearSelection() }
+        return textLabelView.selectedPlainText()
+    }
+}
+
+extension NSAttributedString {
+    @MainActor
+    func attributeRuns<T>(for key: NSAttributedString.Key, as _: T.Type = T.self) -> [(range: NSRange, value: T)] {
+        var result: [(range: NSRange, value: T)] = []
+        enumerateAttribute(key, in: NSRange(location: 0, length: length), options: []) { value, range, _ in
+            if let typed = value as? T { result.append((range, typed)) }
+        }
+        return result
     }
 }

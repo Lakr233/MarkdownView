@@ -1,220 +1,167 @@
-//
-//  MarkdownTheme.swift
-//  MarkdownView
-//
-//  Created by 秋星桥 on 2025/1/3.
-//
-
 import Foundation
 import Litext
 
-#if canImport(UIKit)
-    import UIKit
-#elseif canImport(AppKit)
-    import AppKit
-#endif
-
-public extension MarkdownTheme {
-    @MainActor static var `default`: MarkdownTheme = .init()
-    static let codeScale = 0.85
-    /// Inline code is set at the body's size.
-    static let codeInlineScale = 1.0
-}
-
 public struct MarkdownTheme: Equatable, @unchecked Sendable {
     public struct Fonts: Equatable, @unchecked Sendable {
-        #if canImport(UIKit)
-            public var body = UIFont.preferredFont(forTextStyle: .body)
-            public var codeInline = UIFont.monospacedSystemFont(
-                ofSize: UIFont.preferredFont(forTextStyle: .body).pointSize * codeInlineScale,
-                weight: .regular,
-            )
-            public var bold = UIFont.preferredFont(forTextStyle: .body).bold
-            public var italic = UIFont.preferredFont(forTextStyle: .body).italic
-            public var code = UIFont.monospacedSystemFont(
-                ofSize: ceil(UIFont.preferredFont(forTextStyle: .body).pointSize * codeScale),
-                weight: .regular,
-            )
-            public var largeTitle = UIFont.preferredFont(forTextStyle: .body).bold
-            public var title = UIFont.preferredFont(forTextStyle: .body).bold
-            public var footnote = UIFont.preferredFont(forTextStyle: .footnote)
-        #elseif canImport(AppKit)
-            public var body = NSFont.systemFont(ofSize: NSFont.systemFontSize)
-            public var codeInline = NSFont.monospacedSystemFont(
-                ofSize: NSFont.systemFontSize * codeInlineScale,
-                weight: .regular,
-            )
-            public var bold = NSFont.systemFont(ofSize: NSFont.systemFontSize).bold
-            public var italic = NSFont.systemFont(ofSize: NSFont.systemFontSize).italic
-            public var code = NSFont.monospacedSystemFont(
-                ofSize: ceil(NSFont.systemFontSize * codeScale),
-                weight: .regular,
-            )
-            public var largeTitle = NSFont.systemFont(ofSize: NSFont.systemFontSize).bold
-            public var title = NSFont.systemFont(ofSize: NSFont.systemFontSize).bold
-            public var footnote = NSFont.systemFont(ofSize: NSFont.smallSystemFontSize)
-        #endif
-    }
+        public var body: PlatformFont
+        public var codeInline: PlatformFont
+        public var bold: PlatformFont
+        public var italic: PlatformFont
+        public var code: PlatformFont
+        public var largeTitle: PlatformFont
+        public var title: PlatformFont
+        public var footnote: PlatformFont
 
-    public var fonts: Fonts = .init()
+        public init() {
+            let body = PlatformFont.defaultBody
+            let bold = body.bold
+            self.body = body
+            codeInline = .monospacedSystemFont(ofSize: body.pointSize * MarkdownTheme.codeInlineScale, weight: .regular)
+            self.bold = bold
+            italic = body.italic
+            code = .monospacedSystemFont(ofSize: ceil(body.pointSize * MarkdownTheme.codeScale), weight: .regular)
+            largeTitle = bold
+            title = bold
+            footnote = .defaultFootnote
+        }
+    }
 
     public struct Colors: Equatable, @unchecked Sendable {
-        #if canImport(UIKit)
-            public var body = UIColor.label
-            public var highlight =
-                UIColor(named: "AccentColor")
-                    ?? UIColor(named: "accentColor")
-                    ?? .systemOrange
-            public var emphasis =
-                UIColor(named: "AccentColor")
-                    ?? UIColor(named: "accentColor")
-                    ?? .systemOrange
-            public var code = UIColor.label
-            public var codeBackground = CodeBlockDefaults.background
-            public var codeBlockBackground = CodeBlockDefaults.background
-            public var codeBlockBarBackground = CodeBlockDefaults.barBackground
-            public var selectionBackground: UIColor? =
-                (UIColor(named: "AccentColor")
-                        ?? UIColor(named: "accentColor")
-                        ?? .systemOrange).withAlphaComponent(0.2)
-        #elseif canImport(AppKit)
-            public var body = NSColor.labelColor
-            public var highlight =
-                NSColor(named: "AccentColor")
-                    ?? NSColor(named: "accentColor")
-                    ?? .systemOrange
-            public var emphasis =
-                NSColor(named: "AccentColor")
-                    ?? NSColor(named: "accentColor")
-                    ?? .systemOrange
-            public var code = NSColor.labelColor
-            public var codeBackground = CodeBlockDefaults.background
-            public var codeBlockBackground = CodeBlockDefaults.background
-            public var codeBlockBarBackground = CodeBlockDefaults.barBackground
-            public var selectionBackground: NSColor? =
-                (NSColor(named: "AccentColor")
-                        ?? NSColor(named: "accentColor")
-                        ?? .systemOrange).withAlphaComponent(0.2)
-        #endif
-    }
+        public var body: PlatformColor
+        public var highlight: PlatformColor
+        public var emphasis: PlatformColor
+        public var code: PlatformColor
+        public var codeBackground = CodeBlockDefaults.background
+        public var codeBlockBackground = CodeBlockDefaults.background
+        public var codeBlockBarBackground = CodeBlockDefaults.barBackground
+        public var selectionBackground: PlatformColor?
 
-    public var colors: Colors = .init()
+        public init() {
+            let label = PlatformColor.defaultLabel
+            let accent = PlatformColor.defaultAccent
+            body = label
+            highlight = accent
+            emphasis = accent
+            code = label
+            selectionBackground = accent.withAlphaComponent(0.2)
+        }
+    }
 
     public struct Spacings: Equatable, Sendable {
         public var final: CGFloat = 16
         public var general: CGFloat = 8
         public var list: CGFloat = 8
         public var cell: CGFloat = 32
-        /// Space after every block-level element (paragraphs, headings,
-        /// code blocks, tables…). Defaults match the previously hardcoded
-        /// 16 pt so existing consumers render unchanged.
         public var paragraph: CGFloat = 16
-        /// Extra space above a heading.
         public var headingBefore: CGFloat = 16
     }
-
-    public var spacings: Spacings = .init()
 
     public struct Sizes: Equatable, Sendable {
         public var bullet: CGFloat = 4
     }
 
-    public var sizes: Sizes = .init()
-
     public struct Table: Equatable, @unchecked Sendable {
         public var cornerRadius: CGFloat = 8
         public var borderWidth: CGFloat = 1
-        #if canImport(UIKit)
-            public var borderColor = UIColor.separator
-            public var headerBackgroundColor = UIColor.systemGray6
-            public var cellBackgroundColor = UIColor.clear
-            public var stripeCellBackgroundColor = UIColor.systemGray.withAlphaComponent(0.03)
-        #elseif canImport(AppKit)
-            public var borderColor = NSColor.separatorColor
-            public var headerBackgroundColor = NSColor.windowBackgroundColor
-            public var cellBackgroundColor = NSColor.clear
-            public var stripeCellBackgroundColor = NSColor.systemGray.withAlphaComponent(0.03)
-        #endif
+        public var borderColor: PlatformColor = .defaultSeparator
+        public var headerBackgroundColor: PlatformColor = .defaultTableHeader
+        public var cellBackgroundColor: PlatformColor = .clear
+        public var stripeCellBackgroundColor: PlatformColor = PlatformColor.systemGray.withAlphaComponent(0.03)
     }
 
-    public var table: Table = .init()
+    /// Code highlight colours, one per ``SyntaxToken``; shared defaults ensure default themes compare equal.
+    public struct Syntax: Equatable, @unchecked Sendable {
+        enum Defaults {
+            static let comment = PlatformColor(light: 0x84919E, dark: 0xA5AFBA)
+            static let keyword = PlatformColor(light: 0xB96BCB, dark: 0xD094DD)
+            static let string = PlatformColor(light: 0x51A556, dark: 0x7BC27E)
+            static let number = PlatformColor(light: 0xCF752D, dark: 0xE49B68)
+            static let type = PlatformColor(light: 0x04A3AA, dark: 0x53C1C7)
+            static let attribute = PlatformColor(light: 0x5591DD, dark: 0x82B1ED)
+            static let meta = PlatformColor(light: 0xB3880F, dark: 0xCEA856)
+            static let variable = PlatformColor(light: 0xDB6468, dark: 0xF08E8E)
+        }
 
+        public var comment = Defaults.comment
+        public var keyword = Defaults.keyword
+        public var string = Defaults.string
+        public var number = Defaults.number
+        public var type = Defaults.type
+        public var attribute = Defaults.attribute
+        public var meta = Defaults.meta
+        public var variable = Defaults.variable
+
+        public init() {}
+
+        public func color(for token: SyntaxToken) -> PlatformColor {
+            switch token {
+            case .comment: comment
+            case .keyword: keyword
+            case .string: string
+            case .number: number
+            case .type: type
+            case .attribute: attribute
+            case .meta: meta
+            case .variable: variable
+            }
+        }
+    }
+
+    public var fonts: Fonts = .init()
+    public var colors: Colors = .init()
+    public var spacings: Spacings = .init()
+    public var sizes: Sizes = .init()
+    public var table: Table = .init()
     public var syntax: Syntax = .init()
 
     public init() {}
 }
 
-/// Translucent, so a code block shades whatever it sits on rather than
-/// laying a fixed grey over a tinted page: 5% black in light appearance,
-/// 10% white in dark. The bar sits on the body and lays the same layer
-/// again, so it is one step further from the page.
 enum CodeBlockDefaults {
-    static let background = PlatformColor(
-        light: PlatformColor.black.withAlphaComponent(0.05),
-        dark: PlatformColor.white.withAlphaComponent(0.1),
-    )
+    static let background = PlatformColor(light: PlatformColor.black.withAlphaComponent(0.05), dark: PlatformColor.white.withAlphaComponent(0.1))
     static let barBackground = background
 }
 
 public extension MarkdownTheme {
-    static var defaultValueFont: Fonts {
-        Fonts()
-    }
+    @MainActor static var `default`: MarkdownTheme = .init()
+    static let codeScale = 0.85
+    static let codeInlineScale = 1.0
 
-    static var defaultValueColor: Colors {
-        Colors()
-    }
+    static var defaultValueFont: Fonts { Fonts() }
+    static var defaultValueColor: Colors { Colors() }
+    static var defaultValueSpacing: Spacings { Spacings() }
+    static var defaultValueSize: Sizes { Sizes() }
+    static var defaultValueTable: Table { Table() }
+    static var defaultValueSyntax: Syntax { Syntax() }
 
-    static var defaultValueSpacing: Spacings {
-        Spacings()
-    }
+    @available(*, deprecated, message: "Set `syntax` to change code colours.")
+    var codeHighlightTheme: String { "xcode" }
 
-    static var defaultValueSize: Sizes {
-        Sizes()
-    }
-
-    static var defaultValueTable: Table {
-        Table()
-    }
-}
-
-public extension MarkdownTheme {
     enum FontScale: String, CaseIterable {
-        case tiny
-        case small
-        case middle
-        case large
-        case huge
-    }
-}
+        case tiny, small, middle, large, huge
 
-public extension MarkdownTheme.FontScale {
-    var offset: Int {
-        switch self {
-        case .tiny: -4
-        case .small: -2
-        case .middle: 0
-        case .large: 2
-        case .huge: 4
+        public var offset: Int {
+            switch self {
+            case .tiny: -4
+            case .small: -2
+            case .middle: 0
+            case .large: 2
+            case .huge: 4
+            }
         }
+
+        public func scale(_ font: PlatformFont) -> PlatformFont { font.withSize(max(4, font.pointSize + CGFloat(offset))) }
     }
 
-    func scale(_ font: PlatformFont) -> PlatformFont {
-        let size = max(4, font.pointSize + CGFloat(offset))
-        return font.withSize(size)
-    }
-}
-
-public extension MarkdownTheme {
     mutating func scaleFont(by scale: FontScale) {
-        let defaultFont = Self.defaultValueFont
-        fonts.body = scale.scale(defaultFont.body)
-        fonts.codeInline = scale.scale(defaultFont.codeInline)
-        fonts.bold = scale.scale(defaultFont.bold)
-        fonts.italic = scale.scale(defaultFont.italic)
-        fonts.code = scale.scale(defaultFont.code)
-        fonts.largeTitle = scale.scale(defaultFont.largeTitle)
-        fonts.title = scale.scale(defaultFont.title)
+        let base = Self.defaultValueFont
+        fonts.body = scale.scale(base.body)
+        fonts.codeInline = scale.scale(base.codeInline)
+        fonts.bold = scale.scale(base.bold)
+        fonts.italic = scale.scale(base.italic)
+        fonts.code = scale.scale(base.code)
+        fonts.largeTitle = scale.scale(base.largeTitle)
+        fonts.title = scale.scale(base.title)
     }
 
     mutating func align(to pointSize: CGFloat) {

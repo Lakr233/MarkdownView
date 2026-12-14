@@ -1,10 +1,3 @@
-//
-//  MarkdownParser.swift
-//  FlowMarkdownView
-//
-//  Created by 秋星桥 on 2025/1/2.
-//
-
 import cmark_gfm
 import cmark_gfm_extensions
 import Foundation
@@ -12,75 +5,18 @@ import Foundation
 public final class MarkdownParser: Sendable {
     private nonisolated(unsafe) static let defaultExtensions: [UnsafeMutablePointer<cmark_syntax_extension>] = {
         cmark_gfm_core_extensions_ensure_registered()
-        let extensionNames = [
-            "autolink",
-            "strikethrough",
-            "tagfilter",
-            "tasklist",
-            "table",
-        ]
-        var extensions: [UnsafeMutablePointer<cmark_syntax_extension>] = []
-        extensions.reserveCapacity(extensionNames.count)
-        for extensionName in extensionNames {
-            guard let syntaxExtension = cmark_find_syntax_extension(extensionName) else {
-                assertionFailure()
-                continue
-            }
-            extensions.append(syntaxExtension)
+        return ["autolink", "strikethrough", "tagfilter", "tasklist", "table"].compactMap {
+            let ext = cmark_find_syntax_extension($0)
+            assert(ext != nil)
+            return ext
         }
-        return extensions
     }()
 
     public init() {}
 
-    func withParser<T>(_ block: (UnsafeMutablePointer<cmark_parser>) -> T) -> T {
-        let parser = cmark_parser_new(CMARK_OPT_DEFAULT)!
-        for syntaxExtension in Self.defaultExtensions {
-            cmark_parser_attach_syntax_extension(parser, syntaxExtension)
-        }
-        defer { cmark_parser_free(parser) }
-        return block(parser)
-    }
-
     public struct ParseResult: Sendable {
         public let document: [MarkdownBlockNode]
         public let mathContext: [Int: String]
-    }
-
-    public func parse(_ markdown: String) -> ParseResult {
-        let triggers = scanMathTriggers(in: markdown)
-        let math: MathContext?
-        let sourceMarkdown: String
-        if triggers.mayContainDelimitedMath {
-            let context = MathContext(preprocessText: markdown)
-            context.process(skipTriggerCheck: true)
-            math = context
-            sourceMarkdown = context.indexedContent ?? markdown
-        } else if triggers.mayContainInlineMath {
-            math = MathContext(preprocessText: markdown)
-            sourceMarkdown = markdown
-        } else {
-            math = nil
-            sourceMarkdown = markdown
-        }
-
-        let nodes = withParser { parser in
-            sourceMarkdown.withCString { str in
-                cmark_parser_feed(parser, str, sourceMarkdown.utf8.count)
-                return cmark_parser_finish(parser)
-            }
-        }
-        defer {
-            if let nodes {
-                cmark_node_free(nodes)
-            }
-        }
-        var blocks = dumpBlocks(root: nodes, mathContext: math)
-        if let math {
-            blocks = finalizeMathBlocks(blocks, mathContext: math)
-            return .init(document: blocks, mathContext: math.contents)
-        }
-        return .init(document: blocks, mathContext: [:])
     }
 
     public struct RootBlockRange: Sendable {
@@ -89,82 +25,65 @@ public final class MarkdownParser: Sendable {
         public let endIndex: String.Index
     }
 
+    public func parse(_ markdown: String) -> ParseResult {
+        let triggers = scanMathTriggers(in: markdown)
+        let math = (triggers.mayContainDelimitedMath || triggers.mayContainInlineMath) ? MathContext() : nil
+        let source = triggers.mayContainDelimitedMath ? (math?.process(markdown) ?? markdown) : markdown
+        var blocks = withDocument(for: source) { root -> [MarkdownBlockNode] in
+            guard let root else { assertionFailure(); return [] }
+            assert(root.pointee.type == CMARK_NODE_DOCUMENT.rawValue)
+            var nodes = root.blockChildren
+            if let math { nodes = restoreCodeBlocks(in: nodes, mathContext: math) }
+            return specializeBlocks(nodes)
+        }
+        if let math { blocks = finalizeMathBlocks(blocks, mathContext: math) }
+        return .init(document: blocks, mathContext: math?.contents ?? [:])
+    }
+
     public func parseBlockRange(_ markdown: String) -> [RootBlockRange] {
-        var ranges = [RootBlockRange]()
+        withDocument(for: markdown) { root in
+            guard let root else { assertionFailure(); return [] }
+            assert(root.pointee.type == CMARK_NODE_DOCUMENT.rawValue)
+            let utf8 = markdown.utf8, lf = UInt8(ascii: "\n")
+            var currentLine = 1, lineStart = markdown.startIndex
+            var lineEnd = utf8[lineStart...].firstIndex(of: lf) ?? markdown.endIndex
 
-        let root = withParser { parser in
-            markdown.withCString { str in
-                cmark_parser_feed(parser, str, markdown.utf8.count)
-                return cmark_parser_finish(parser)
+            func index(line: Int, column: Int, inclusiveEnd: Bool) -> String.Index? {
+                if line < currentLine {
+                    currentLine = 1; lineStart = markdown.startIndex
+                    lineEnd = utf8[lineStart...].firstIndex(of: lf) ?? markdown.endIndex
+                }
+                while currentLine < line {
+                    guard lineEnd < markdown.endIndex else { return inclusiveEnd ? markdown.endIndex : nil }
+                    lineStart = utf8.index(after: lineEnd)
+                    lineEnd = utf8[lineStart...].firstIndex(of: lf) ?? markdown.endIndex
+                    currentLine += 1
+                }
+                let offset = inclusiveEnd ? column : column - 1
+                if offset < 0 { return lineStart }
+                guard let target = utf8.index(lineStart, offsetBy: offset, limitedBy: lineEnd) else { return lineEnd }
+                return target.samePosition(in: markdown) ?? lineEnd
+            }
+
+            return root.children.compactMap { block in
+                let n = block.pointee
+                guard let start = index(line: Int(n.start_line), column: Int(n.start_column), inclusiveEnd: false),
+                      let end = index(line: Int(n.end_line), column: Int(n.end_column), inclusiveEnd: true)
+                else { assertionFailure(); return nil }
+                return RootBlockRange(type: block.nodeType, startIndex: start, endIndex: end)
             }
         }
-        guard let root else {
-            assertionFailure()
-            return ranges
+    }
+
+    private func withDocument<T>(for markdown: String, _ body: (UnsafeNode?) -> T) -> T {
+        let parser = cmark_parser_new(CMARK_OPT_DEFAULT)!
+        for ext in Self.defaultExtensions { cmark_parser_attach_syntax_extension(parser, ext) }
+        let root = markdown.withCString {
+            cmark_parser_feed(parser, $0, markdown.utf8.count)
+            return cmark_parser_finish(parser)
         }
-        defer { cmark_node_free(root) }
-
-        assert(root.pointee.type == CMARK_NODE_DOCUMENT.rawValue)
-        for block in root.children {
-            let node = block.pointee
-
-            let startLine = Int(node.start_line)
-            let startColumn = Int(node.start_column)
-            let endLine = Int(node.end_line)
-            let endColumn = Int(node.end_column)
-
-            guard let startIndex = getIndex(forLine: startLine, column: startColumn, in: markdown),
-                  let endIndex = getIndex(forLine: endLine, column: endColumn, columnIsInclusiveEnd: true, in: markdown)
-            else {
-                assertionFailure()
-                continue
-            }
-            let content = RootBlockRange(type: block.nodeType, startIndex: startIndex, endIndex: endIndex)
-            ranges.append(content)
-        }
-        return ranges
+        cmark_parser_free(parser)
+        defer { if let root { cmark_node_free(root) } }
+        return body(root)
     }
-}
-
-private func getIndex(forLine targetLine: Int, column targetColumn: Int, columnIsInclusiveEnd: Bool = false, in text: String) -> String.Index? {
-    var currentLine = 1
-    var lineStartIndex = text.startIndex
-
-    // "\r\n" is a single Character, so search bytes: cmark counts lines by LF.
-    let newline = UInt8(ascii: "\n")
-    while currentLine < targetLine {
-        guard let newlineIndex = text.utf8[lineStartIndex...].firstIndex(of: newline) else {
-            return nil
-        }
-        lineStartIndex = text.utf8.index(after: newlineIndex)
-        currentLine += 1
-    }
-
-    // cmark 使用 1-based 列号，需要减1转换为 0-based
-    let targetOffset = columnIsInclusiveEnd ? targetColumn : targetColumn - 1
-
-    let lineEndIndex: String.Index = if let newlineIndex = text.utf8[lineStartIndex...].firstIndex(of: newline) {
-        newlineIndex
-    } else {
-        text.endIndex
-    }
-
-    guard let lineStartUTF8 = lineStartIndex.samePosition(in: text.utf8),
-          let lineEndUTF8 = lineEndIndex.samePosition(in: text.utf8)
-    else {
-        return lineEndIndex
-    }
-
-    let maxOffset = text.utf8.distance(from: lineStartUTF8, to: lineEndUTF8)
-
-    if targetOffset > maxOffset {
-        return lineEndIndex
-    }
-
-    if targetOffset < 0 {
-        return lineStartIndex
-    }
-
-    let utf8Index = text.utf8.index(lineStartUTF8, offsetBy: targetOffset)
-    return utf8Index.samePosition(in: text) ?? lineEndIndex
 }

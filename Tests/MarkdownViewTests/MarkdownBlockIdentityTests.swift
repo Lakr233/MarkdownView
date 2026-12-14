@@ -8,313 +8,83 @@ import Testing
     import AppKit
 #endif
 
-/// The cheapest way to speed up streaming is to stop rebuilding blocks that did
-/// not change, keyed on the block node. Block nodes are `Hashable`, so two
-/// identical blocks in one document are the same key — and several things a
-/// block carries must stay distinct anyway: its own quoting bar, its own code
-/// view, its own table, its own position in a numbered list.
-///
-/// These are the cases where sharing by block value would be wrong.
+@MainActor
 struct MarkdownBlockIdentityTests {
-    @MainActor
     private func blockquoteGroups(in text: NSAttributedString) -> [BlockquoteGroup] {
         var groups: [BlockquoteGroup] = []
-        text.enumerateAttribute(
-            .blockquoteGroup,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, _, _ in
-            guard let group = value as? BlockquoteGroup else { return }
-            if !groups.contains(where: { $0 === group }) {
-                groups.append(group)
-            }
+        for (_, group) in text.attributeRuns(for: .blockquoteGroup, as: BlockquoteGroup.self) {
+            if !groups.contains(where: { $0 === group }) { groups.append(group) }
         }
         return groups
     }
 
-    @MainActor
-    @Test
-    func `Two identical quotes are two quotes, not one`() {
-        let view = RenderProbe.view("""
-        > 完全相同的引用 identical quote
-
-        Between the two quotes.
-
-        > 完全相同的引用 identical quote
-        """)
-
-        let groups = blockquoteGroups(in: view.textLabelView.attributedText)
-        #expect(groups.count == 2)
-        #expect(groups[0] !== groups[1])
-        // One bar each: a shared group would union the two spans and paint a
-        // single bar straight through the paragraph between them.
-        #expect(view.blockquoteBars.count == 2)
+    private func assertDistinctPair<V: PlatformView>(_ views: [V], in host: MarkdownTextView, sourceLocation: SourceLocation = #_sourceLocation) {
+        #expect(views.count == 2, sourceLocation: sourceLocation)
+        guard views.count == 2 else { return }
+        #expect(views[0] !== views[1], sourceLocation: sourceLocation)
+        #expect(views.allSatisfy { $0.superview === host && !$0.isHidden }, sourceLocation: sourceLocation)
+        #expect(views[0].frame.minY != views[1].frame.minY, sourceLocation: sourceLocation)
     }
 
-    @MainActor
     @Test
-    func `Two identical quotes stay two quotes after a rebuild reuses them`() {
-        // The first build populates the block cache; the second is the one that
-        // can go wrong. A cache keyed on the block's value rather than on its
-        // position would hand both quotes the same fragment here, and with it
-        // the same group — one bar drawn straight through the paragraph between
-        // them.
-        let markdown = """
-        > 完全相同的引用 identical quote
-
-        Between the two quotes.
-
-        > 完全相同的引用 identical quote
-        """
+    func `Two identical quotes stay two distinct quotes before and after rebuild reuse`() {
+        let markdown = "> 完全相同的引用 identical quote\n\nBetween the two quotes.\n\n> 完全相同的引用 identical quote"
         let view = RenderProbe.view(markdown)
-        RenderProbe.show(markdown, in: view)
-
-        let groups = blockquoteGroups(in: view.textLabelView.attributedText)
-        #expect(groups.count == 2)
-        #expect(groups[0] !== groups[1])
-        #expect(view.blockquoteBars.count == 2)
-    }
-
-    @MainActor
-    @Test
-    func `Adjacent quote lines stay one quote`() {
-        let view = RenderProbe.view("""
-        > 第一行 first line
-        > 第二行 second line
-        > 第三行 third line
-        """)
-
-        #expect(blockquoteGroups(in: view.textLabelView.attributedText).count == 1)
-        #expect(view.blockquoteBars.count == 1)
-    }
-
-    @MainActor
-    @Test
-    func `Two identical code blocks get two code views`() {
-        let view = RenderProbe.view("""
-        ```swift
-        let answer = 42
-        ```
-
-        Between the two blocks.
-
-        ```swift
-        let answer = 42
-        ```
-        """)
-
-        let codeViews = view.contextViews.compactMap { $0 as? CodeView }
-        #expect(codeViews.count == 2)
-        #expect(codeViews[0] !== codeViews[1])
-        // Both must be placed: a single view cannot sit in two places.
-        #expect(codeViews.allSatisfy { $0.superview === view && !$0.isHidden })
-        #expect(codeViews[0].frame.minY != codeViews[1].frame.minY)
-    }
-
-    @MainActor
-    @Test
-    func `Two identical tables get two table views`() {
-        let view = RenderProbe.view("""
-        | A | B |
-        | - | - |
-        | 1 | 2 |
-
-        Between the two tables.
-
-        | A | B |
-        | - | - |
-        | 1 | 2 |
-        """)
-
-        let tableViews = view.contextViews.compactMap { $0 as? TableView }
-        #expect(tableViews.count == 2)
-        #expect(tableViews[0] !== tableViews[1])
-        #expect(tableViews.allSatisfy { $0.superview === view && !$0.isHidden })
-        #expect(tableViews[0].frame.minY != tableViews[1].frame.minY)
-    }
-
-    @MainActor
-    @Test
-    func `A repeated paragraph appears once per occurrence`() {
-        let view = RenderProbe.view("""
-        完全相同的一段 repeated paragraph.
-
-        完全相同的一段 repeated paragraph.
-
-        完全相同的一段 repeated paragraph.
-        """)
-
-        let text = view.textLabelView.attributedText.string as NSString
-        var count = 0
-        var cursor = 0
-        while cursor < text.length {
-            let range = text.range(
-                of: "repeated paragraph.",
-                options: [],
-                range: NSRange(location: cursor, length: text.length - cursor),
-            )
-            guard range.location != NSNotFound else { break }
-            count += 1
-            cursor = range.upperBound
-        }
-        #expect(count == 3)
-    }
-
-    @MainActor
-    @Test
-    func `A numbered list carries its start index into each marker`() {
-        let view = RenderProbe.view("""
-        5. 第五 five
-        6. 第六 six
-        7. 第七 seven
-        """)
-
-        let markers = RenderProbe.attachmentTexts(in: view.textLabelView.attributedText)
-        #expect(markers == ["5. ", "6. ", "7. "])
-    }
-
-    @MainActor
-    @Test
-    func `Identical list text at two depths gets two indents`() {
-        let view = RenderProbe.view("""
-        - 相同文字 same text outer
-          - 相同文字 same text inner
-        """)
-        let text = view.textLabelView.attributedText
-
-        let outer = RenderProbe.paragraphStyle(at: "same text outer", in: text)
-        let inner = RenderProbe.paragraphStyle(at: "same text inner", in: text)
-
-        #expect(outer?.headIndent == ListMarkerLayout.indent)
-        #expect(inner?.headIndent == ListMarkerLayout.indent * 2)
-        #expect(outer?.firstLineHeadIndent == outer?.headIndent)
-        #expect(inner?.firstLineHeadIndent == inner?.headIndent)
-    }
-
-    @MainActor
-    @Test
-    func `Bullet, task and numbered markers stand for their own markdown`() {
-        let view = RenderProbe.view("""
-        - bullet one
-        - bullet two
-
-        1. numbered one
-
-        - [ ] open task
-        - [x] done task
-        """)
-
-        let markers = RenderProbe.attachmentTexts(in: view.textLabelView.attributedText)
-        #expect(markers == ["- ", "- ", "1. ", "- [ ] ", "- [x] "])
-    }
-
-    @MainActor
-    @Test
-    func `A nested bullet marker carries its nesting`() {
-        let view = RenderProbe.view("""
-        - outer
-          - inner
-            - innermost
-        """)
-
-        #expect(RenderProbe.attachmentTexts(in: view.textLabelView.attributedText) == [
-            "- ", "  - ", "    - ",
-        ])
-    }
-
-    @MainActor
-    @Test
-    func `Blocks keep document order`() {
-        let view = RenderProbe.view("""
-        first paragraph
-
-        - a bullet
-
-        second paragraph
-
-        > a quote
-
-        third paragraph
-        """)
-        let text = view.textLabelView.attributedText.string as NSString
-
-        let first = text.range(of: "first paragraph").location
-        let bullet = text.range(of: "a bullet").location
-        let second = text.range(of: "second paragraph").location
-        let quote = text.range(of: "a quote").location
-        let third = text.range(of: "third paragraph").location
-
-        #expect(first < bullet)
-        #expect(bullet < second)
-        #expect(second < quote)
-        #expect(quote < third)
-    }
-
-    @MainActor
-    @Test
-    func `A code block reserves exactly the height its view occupies`() {
-        // The reserved height is read off the code view, so a cache that hands
-        // back a block built against a different view would reserve the wrong
-        // band and let the code paint over the paragraph below it.
-        let view = RenderProbe.view("""
-        Before.
-
-        ```swift
-        let a = 1
-        let b = 2
-        let c = 3
-        ```
-
-        After.
-        """)
-
-        let codeView = view.contextViews.compactMap { $0 as? CodeView }.first
-        let text = view.textLabelView.attributedText
-        var reserved: CGFloat?
-        text.enumerateAttribute(
-            .contextView,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, range, _ in
-            guard value is CodeView else { return }
-            reserved = (text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
-                as? NSParagraphStyle)?.minimumLineHeight
+        for pass in 0 ..< 2 {
+            if pass == 1 { RenderProbe.show(markdown, in: view) }
+            let groups = blockquoteGroups(in: view.textLabelView.attributedText)
+            #expect(groups.count == 2 && groups[0] !== groups[1])
+            #expect(view.blockquoteBars.count == 2)
         }
 
-        #expect(codeView != nil)
-        #expect(reserved == codeView?.intrinsicContentSize.height)
-        #expect((reserved ?? 0) > 0)
+        let single = RenderProbe.view("> 第一行 first line\n> 第二行 second line\n> 第三行 third line")
+        #expect(blockquoteGroups(in: single.textLabelView.attributedText).count == 1 && single.blockquoteBars.count == 1)
     }
 
-    @MainActor
     @Test
-    func `A table reserves exactly the height its view occupies`() {
-        let view = RenderProbe.view("""
-        Before.
+    func `Two identical code blocks or tables each get distinct placed views`() {
+        let codeHost = RenderProbe.view("```swift\nlet answer = 42\n```\n\nBetween.\n\n```swift\nlet answer = 42\n```")
+        assertDistinctPair(codeHost.codeViews, in: codeHost)
 
-        | A | B |
-        | - | - |
-        | 1 | 2 |
-        | 3 | 4 |
+        let tableHost = RenderProbe.view("| A | B |\n| - | - |\n| 1 | 2 |\n\nBetween.\n\n| A | B |\n| - | - |\n| 1 | 2 |")
+        assertDistinctPair(tableHost.tableViews, in: tableHost)
+    }
 
-        After.
-        """)
+    @Test
+    func `Repeated paragraphs, numbered lists, nested list indents, markers, and document order are preserved`() {
+        let repeated = RenderProbe.view("完全相同的一段 repeated paragraph.\n\n完全相同的一段 repeated paragraph.\n\n完全相同的一段 repeated paragraph.")
+        #expect(repeated.textLabelView.attributedText.string.components(separatedBy: "repeated paragraph.").count - 1 == 3)
 
-        let tableView = view.contextViews.compactMap { $0 as? TableView }.first
-        let text = view.textLabelView.attributedText
-        var reserved: CGFloat?
-        text.enumerateAttribute(
-            .contextView,
-            in: NSRange(location: 0, length: text.length),
-            options: [],
-        ) { value, range, _ in
-            guard value is TableView else { return }
-            reserved = (text.attribute(.paragraphStyle, at: range.location, effectiveRange: nil)
-                as? NSParagraphStyle)?.minimumLineHeight
-        }
+        let numbered = RenderProbe.view("5. 第五 five\n6. 第六 six\n7. 第七 seven")
+        #expect(RenderProbe.attachmentTexts(in: numbered.textLabelView.attributedText) == ["5. ", "6. ", "7. "])
 
-        #expect(tableView != nil)
-        #expect(reserved == tableView?.intrinsicContentHeight)
-        #expect((reserved ?? 0) > 0)
+        let nestedText = RenderProbe.view("- 相同文字 same text outer\n  - 相同文字 same text inner").textLabelView.attributedText
+        let outer = RenderProbe.paragraphStyle(at: "same text outer", in: nestedText)
+        let inner = RenderProbe.paragraphStyle(at: "same text inner", in: nestedText)
+        #expect(outer?.headIndent == ListMarkerLayout.indent && outer?.firstLineHeadIndent == outer?.headIndent)
+        #expect(inner?.headIndent == ListMarkerLayout.indent * 2 && inner?.firstLineHeadIndent == inner?.headIndent)
+
+        let markers = RenderProbe.view("- bullet one\n- bullet two\n\n1. numbered one\n\n- [ ] open task\n- [x] done task")
+        #expect(RenderProbe.attachmentTexts(in: markers.textLabelView.attributedText) == ["- ", "- ", "1. ", "- [ ] ", "- [x] "])
+
+        let nestedBullets = RenderProbe.view("- outer\n  - inner\n    - innermost")
+        #expect(RenderProbe.attachmentTexts(in: nestedBullets.textLabelView.attributedText) == ["- ", "  - ", "    - "])
+
+        let ordered = RenderProbe.view("first paragraph\n\n- a bullet\n\nsecond paragraph\n\n> a quote\n\nthird paragraph").textLabelView.attributedText.string as NSString
+        let locations = ["first paragraph", "a bullet", "second paragraph", "a quote", "third paragraph"].map { ordered.range(of: $0).location }
+        #expect(zip(locations, locations.dropFirst()).allSatisfy { $0 < $1 })
+    }
+
+    @Test
+    func `Code blocks and tables reserve exactly the height their views occupy`() throws {
+        let codeHost = RenderProbe.view("Before.\n\n```swift\nlet a = 1\nlet b = 2\nlet c = 3\n```\n\nAfter.")
+        let codeView = try #require(codeHost.firstCodeView)
+        let codeReserved = RenderProbe.reservedHeight(for: codeView, in: codeHost.textLabelView.attributedText)
+        #expect(codeReserved == codeView.intrinsicContentSize.height && (codeReserved ?? 0) > 0)
+
+        let tableHost = RenderProbe.view("Before.\n\n| A | B |\n| - | - |\n| 1 | 2 |\n| 3 | 4 |\n\nAfter.")
+        let tableView = try #require(tableHost.firstTableView)
+        let tableReserved = RenderProbe.reservedHeight(for: tableView, in: tableHost.textLabelView.attributedText)
+        #expect(tableReserved == tableView.intrinsicContentHeight && (tableReserved ?? 0) > 0)
     }
 }

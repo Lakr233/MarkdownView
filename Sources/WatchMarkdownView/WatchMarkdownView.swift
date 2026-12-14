@@ -1,71 +1,33 @@
-//
-//  WatchMarkdownView.swift
-//  WatchMarkdownView
-//
-//  Read-only markdown renderer for watchOS.
-//
-//  Architecture:
-//  - A single TextLabel on watchOS
-//  - Block elements lowered into one attributed string
-//  - Lists, blockquotes, rules, code blocks, and tables rendered via draw actions
-//
+// WatchMarkdownView.swift
 
 import Foundation
 import Litext
+import LRUCache
 import MarkdownParser
 import SwiftUI
 
 /// A read-only SwiftUI view that renders Markdown on watchOS.
-///
-/// Wrap in a `ScrollView` when the content may exceed screen height.
-///
-/// ```swift
-/// ScrollView {
-///     WatchMarkdownView(markdown: text)
-///         .padding()
-/// }
-/// ```
 public struct WatchMarkdownView: View {
-    private enum Content {
-        case markdown(String)
-        case blocks([MarkdownBlockNode])
-    }
+    private enum Content { case markdown(String), blocks([MarkdownBlockNode]) }
 
     private let content: Content
     private let theme: WatchMarkdownTheme
     private let contentWidth: CGFloat
 
     @Environment(\.displayScale) private var displayScale
+    @MainActor private static let parseCache = LRUCache<String, [MarkdownBlockNode]>(countLimit: 4)
 
-    @MainActor
-    private static var parseCache: [(key: String, blocks: [MarkdownBlockNode])] = []
-    private static let parseCacheLimit = 4
-
-    // MARK: - Initializers
-
-    /// Parse and display a Markdown string.
-    public init(
-        markdown: String,
-        theme: WatchMarkdownTheme = .default,
-        contentWidth: CGFloat = 200,
-    ) {
+    public init(markdown: String, theme: WatchMarkdownTheme = .default, contentWidth: CGFloat = 200) {
+        content = .markdown(markdown)
         self.theme = theme
         self.contentWidth = contentWidth
-        content = .markdown(markdown)
     }
 
-    /// Display pre-parsed blocks (e.g. when you already hold a ParseResult).
-    public init(
-        blocks: [MarkdownBlockNode],
-        theme: WatchMarkdownTheme = .default,
-        contentWidth: CGFloat = 200,
-    ) {
+    public init(blocks: [MarkdownBlockNode], theme: WatchMarkdownTheme = .default, contentWidth: CGFloat = 200) {
         content = .blocks(blocks)
         self.theme = theme
         self.contentWidth = contentWidth
     }
-
-    // MARK: - Body
 
     public var body: some View {
         TextLabel(attributedString: attributedString)
@@ -74,37 +36,18 @@ public struct WatchMarkdownView: View {
 
     @MainActor
     private var attributedString: NSAttributedString {
-        WatchTextBuilder(
-            blocks: resolvedBlocks,
-            theme: theme,
-            maxWidth: contentWidth,
-            scale: displayScale,
-        )
-        .build()
-    }
-
-    @MainActor
-    private var resolvedBlocks: [MarkdownBlockNode] {
-        switch content {
-        case let .blocks(blocks):
-            blocks
-        case let .markdown(markdown):
-            Self.parsedBlocks(for: markdown)
+        let blocks = switch content {
+        case let .blocks(blocks): blocks
+        case let .markdown(markdown): Self.parsedBlocks(for: markdown)
         }
+        return WatchTextBuilder(blocks: blocks, theme: theme, maxWidth: contentWidth, scale: displayScale).build()
     }
 
     @MainActor
     private static func parsedBlocks(for markdown: String) -> [MarkdownBlockNode] {
-        if let index = parseCache.firstIndex(where: { $0.key == markdown }) {
-            let entry = parseCache.remove(at: index)
-            parseCache.insert(entry, at: 0)
-            return entry.blocks
-        }
+        if let cached = parseCache.value(forKey: markdown) { return cached }
         let blocks = MarkdownParser().parse(markdown).document
-        parseCache.insert((key: markdown, blocks: blocks), at: 0)
-        if parseCache.count > parseCacheLimit {
-            parseCache.removeLast()
-        }
+        parseCache.setValue(blocks, forKey: markdown)
         return blocks
     }
 }

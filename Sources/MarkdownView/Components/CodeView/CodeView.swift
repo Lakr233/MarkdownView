@@ -1,15 +1,40 @@
-//
-//  Created by ktiays on 2025/1/22.
-//  Copyright (c) 2025 ktiays. All rights reserved.
-//
-
-import Litext
 import LitextAnimation
 
-final class CodeView: PlatformView {
-    // MARK: - CONTENT
+#if canImport(UIKit)
+    typealias PlatformButton = UIButton
+#elseif canImport(AppKit)
+    typealias PlatformButton = NSButton
+#endif
 
-    private var needsTextRebuild = false
+@MainActor
+enum CodeViewConfiguration {
+    nonisolated static let barPadding: CGFloat = 8, codePadding: CGFloat = 8
+    nonisolated static let codeLineSpacing: CGFloat = 4, lineNumberPadding: CGFloat = 8
+
+    static func lineCount(in content: String) -> Int {
+        guard !content.isEmpty else { return 1 }
+        var lines = 1, prevCR = false
+        for scalar in content.unicodeScalars {
+            let v = scalar.value
+            if v == 0x0A { if !prevCR { lines += 1 }; prevCR = false }
+            else if v == 0x0D { lines += 1; prevCR = true }
+            else { if v == 0x0B || v == 0x0C || v == 0x85 || v == 0x2028 || v == 0x2029 { lines += 1 }; prevCR = false }
+        }
+        return lines
+    }
+
+    static func intrinsicHeight(lineCount: Int, theme: MarkdownTheme = .default) -> CGFloat {
+        let lh = theme.fonts.code.lineHeight
+        return ceil(lh + barPadding * 2 + lh * CGFloat(lineCount) + codePadding * 2 + codeLineSpacing * CGFloat(max(lineCount - 1, 0)))
+    }
+}
+
+final class CodeView: FlippedView {
+    nonisolated static let copyFeedbackDuration: TimeInterval = 1.5
+
+    private var needsTextRebuild = false, cachedLineCount = 1, highlightedContent = ""
+    var highlightKey: Int?
+    private(set) var highlightedKey: Int?
 
     var theme: MarkdownTheme = .default {
         didSet {
@@ -17,324 +42,250 @@ final class CodeView: PlatformView {
             languageLabel.font = theme.fonts.code
             applyBackgroundColors()
             textView.selectionBackgroundColor = theme.colors.selectionBackground
-            if !content.isEmpty {
-                updateLineNumberView()
-            }
-            if oldValue.fonts.code != theme.fonts.code
-                || oldValue.colors.code != theme.colors.code
-                || oldValue.syntax != theme.syntax
-            {
+            if !content.isEmpty { updateLineNumberView() }
+            if oldValue.fonts.code != theme.fonts.code || oldValue.colors.code != theme.colors.code || oldValue.syntax != theme.syntax {
                 needsTextRebuild = true
             }
         }
     }
 
-    var language: String = "" {
+    var language = "" {
         didSet {
-            let displayText = language.isEmpty ? "</>" : language
-            if languageLabel.text != displayText {
-                languageLabel.text = displayText
-            }
-            // The label is sized in layout.
-            if oldValue != language {
-                resetCopyFeedback()
-                reloadActions()
-                markNeedsLayout()
-            }
+            let display = language.isEmpty ? "</>" : language
+            if languageLabel.text != display { languageLabel.text = display }
+            if oldValue != language { resetCopyFeedback(); reloadActions(); markNeedsLayout() }
         }
     }
 
-    var highlightMap: CodeHighlighter.HighlightMap = .init() {
-        didSet {
-            if oldValue != highlightMap {
-                needsTextRebuild = true
-            }
-        }
+    var highlightMap: CodeHighlighter.HighlightMap = [:] {
+        didSet { if oldValue != highlightMap { needsTextRebuild = true } }
     }
 
-    var content: String = "" {
+    var content = "" {
         didSet {
-            // A reused view takes another block, and a streaming block's
-            // copy is already stale; either way it no longer shows "copied".
-            if oldValue != content {
-                resetCopyFeedback()
-            }
+            if oldValue != content { resetCopyFeedback() }
             guard oldValue != content || needsTextRebuild else { return }
             needsTextRebuild = false
             cachedLineCount = CodeViewConfiguration.lineCount(in: content)
             textView.attributedText = highlightMap.apply(to: content, with: theme)
             updateLineNumberView()
-            // A line can grow without the frame changing, and the text
-            // view and scroll extent are sized in layout.
             markNeedsLayout()
         }
     }
 
-    private var cachedLineCount: Int = 1
-    private var highlightedContent: String = ""
+    var previewAction: ((String?, NSAttributedString) -> Void)? {
+        didSet { if (oldValue == nil) != (previewAction == nil) { markNeedsLayout() } }
+    }
 
-    /// The highlight cache key of the block this view shows.
-    var highlightKey: Int?
-    /// The key whose map colours the text now, or nil while the colours
-    /// on screen are a stale prefix's or none at all.
-    private(set) var highlightedKey: Int?
+    weak var actionProvider: CodeBlockActionProvider? {
+        didSet { if oldValue !== actionProvider { reloadActions() } }
+    }
 
-    /// Applies content and its highlight map together. Pass `nil` while the
-    /// map for `newContent` is still being computed: the previous map is kept
-    /// when the new content extends the previously highlighted content
-    /// (streaming append), so the colored prefix does not flash back to
-    /// plain text on every chunk.
-    func setContent(
-        _ newContent: String,
-        highlightMap map: CodeHighlighter.HighlightMap?,
-        highlightKey key: Int? = nil,
-    ) {
+    var actions: [CodeBlockAction] = []
+    var actionButtons: [PlatformButton] = []
+
+    lazy var barView = PlatformView()
+    lazy var scrollView = HorizontalScrollView()
+    lazy var copyButton = PlatformButton.makeBarButton()
+    lazy var expandButton = PlatformButton.makeBarButton()
+    lazy var previewButton = PlatformButton.makeBarButton()
+    lazy var languageLabel = BarTextLabel()
+    lazy var textView = LTXAnimatableLabel()
+    lazy var lineNumberView = LineNumberView()
+
+    /// Trailing-to-leading order: Expand, Copy, Preview, then host actions.
+    var barButtons: [PlatformButton] { [expandButton, copyButton, previewButton] + actionButtons.reversed() }
+
+    override init(frame: CGRect) { super.init(frame: frame); configureSubviews() }
+
+    @available(*, unavailable)
+    required init?(coder _: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    /// Applies content and highlight map together, retaining a prefix highlight on streaming appends.
+    func setContent(_ newContent: String, highlightMap map: CodeHighlighter.HighlightMap?, highlightKey key: Int? = nil) {
         if let map {
-            highlightedContent = newContent
-            highlightedKey = key
-            highlightMap = map
+            highlightedContent = newContent; highlightedKey = key; highlightMap = map
         } else {
             highlightedKey = nil
-            if !newContent.hasPrefix(highlightedContent) {
-                highlightedContent = ""
-                highlightMap = .init()
-            }
+            if !newContent.hasPrefix(highlightedContent) { highlightedContent = ""; highlightMap = [:] }
         }
         content = newContent
     }
 
-    // MARK: CONTENT -
+    private func configureSubviews() {
+        setCornerRadius(8)
+        #if canImport(UIKit)
+            clipsToBounds = false
+            barView.setCornerRadius(8, maskedCorners: [.layerMinXMinYCorner, .layerMaxXMinYCorner])
+        #elseif canImport(AppKit)
+            barView.wantsLayer = true
+        #endif
+        addSubview(barView); barView.addSubview(languageLabel)
 
-    var previewAction: ((String?, NSAttributedString) -> Void)? {
-        didSet {
-            guard (oldValue == nil) != (previewAction == nil) else { return }
-            markNeedsLayout()
-        }
+        configureBarButton(previewButton, symbol: "eye", title: nil, action: #selector(handlePreview(_:)))
+        configureBarButton(copyButton, symbol: TableSymbol.copy, title: TableTitleText.copy, action: #selector(handleCopy(_:)))
+        configureBarButton(expandButton, symbol: TableSymbol.expand, title: TableTitleText.expand, action: #selector(handleExpand(_:)))
+
+        textView.setClearBackground(); textView.preferredMaxLayoutWidth = .greatestFiniteMagnitude
+        textView.isSelectable = true; textView.selectionBackgroundColor = theme.colors.selectionBackground
+
+        let pad = CodeViewConfiguration.codePadding
+        #if canImport(UIKit)
+            scrollView.blankLeadingWidth = pad; scrollView.blankTrailingWidth = pad
+            addSubview(scrollView); scrollView.addSubview(textView)
+        #elseif canImport(AppKit)
+            scrollView.contentInsets = NSEdgeInsets(top: pad, left: pad, bottom: pad, right: pad)
+            addSubview(scrollView); scrollView.documentView = textView
+        #endif
+
+        lineNumberView.setClearBackground()
+        insertPlatformSubview(lineNumberView, below: scrollView)
+        updateLineNumberView(); applyBackgroundColors()
     }
 
-    /// Supplies the host's own buttons, asked again when the language changes.
-    weak var actionProvider: CodeBlockActionProvider? {
-        didSet {
-            guard oldValue !== actionProvider else { return }
-            reloadActions()
-        }
+    private func configureBarButton(_ button: PlatformButton, symbol: String, title: String?, action: Selector, tag: Int = 0) {
+        button.configureBarButton(symbol: symbol, title: title, target: self, action: action, tag: tag)
+        barView.addSubview(button)
     }
 
-    var actions: [CodeBlockAction] = []
-
-    lazy var barView: PlatformView = .init()
-    #if canImport(UIKit)
-        lazy var scrollView: HorizontalClippingScrollView = .init()
-        lazy var copyButton: UIButton = .init()
-        lazy var expandButton: UIButton = .init()
-        lazy var previewButton: UIButton = .init()
-        var actionButtons: [UIButton] = []
-    #elseif canImport(AppKit)
-        lazy var scrollView: NSScrollView = {
-            let sv = HorizontalScrollView()
-            sv.hasVerticalScroller = false
-            sv.hasHorizontalScroller = false
-            sv.drawsBackground = false
-            return sv
-        }()
-
-        lazy var copyButton: NSButton = .init(title: "", target: nil, action: nil)
-        lazy var expandButton: NSButton = .init(title: "", target: nil, action: nil)
-        lazy var previewButton: NSButton = .init(title: "", target: nil, action: nil)
-        var actionButtons: [NSButton] = []
-    #endif
-
-    lazy var languageLabel: BarTextLabel = .init()
-    /// Animates streamed code only while a `MarkdownStreamView` gives it an
-    /// animator; until then it draws exactly like a plain label.
-    lazy var textView: LTXAnimatableLabel = .init()
-    lazy var lineNumberView: LineNumberView = .init()
-
-    override init(frame: CGRect) {
-        super.init(frame: frame)
-        configureSubviews()
-        updateLineNumberView()
-    }
-
-    @available(*, unavailable)
-    required init?(coder _: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    static func intrinsicHeight(for content: String, theme: MarkdownTheme = .default) -> CGFloat {
-        CodeViewConfiguration.intrinsicHeight(for: content, theme: theme)
+    private func applyBackgroundColors() {
+        setBackgroundColor(theme.colors.codeBlockBackground)
+        barView.setBackgroundColor(theme.colors.codeBlockBarBackground)
     }
 
     #if canImport(UIKit)
-        override func layoutSubviews() {
-            super.layoutSubviews()
-            performLayout()
-            updateLineNumberView()
-        }
-    #elseif canImport(AppKit)
-        override nonisolated var isFlipped: Bool {
-            true
-        }
-
-        override func viewDidChangeEffectiveAppearance() {
-            super.viewDidChangeEffectiveAppearance()
-            applyBackgroundColors()
-        }
-
-        override func layout() {
-            super.layout()
-            performLayout()
-            updateLineNumberView()
-        }
-    #endif
-
-    #if canImport(UIKit)
-        func interactionTarget(at point: CGPoint, event: UIEvent? = nil) -> UIView? {
-            for button in barButtons where !button.isHidden {
-                let buttonPoint = button.convert(point, from: self)
-                guard button.bounds.contains(buttonPoint) else { continue }
-                return button.hitTest(buttonPoint, with: event) ?? button
-            }
-
-            let textPoint = textView.convert(point, from: self)
-            if textView.bounds.contains(textPoint),
-               let target = textView.hitTest(textPoint, with: event)
-            {
-                return target
-            }
-
-            let scrollPoint = scrollView.convert(point, from: self)
-            if scrollView.bounds.contains(scrollPoint),
-               scrollView.contentSize.width > scrollView.bounds.width + 1
-            {
-                return scrollView
-            }
-
-            return nil
-        }
-
+        override func layoutSubviews() { super.layoutSubviews(); performLayout(); updateLineNumberView() }
         override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-            guard isUserInteractionEnabled,
-                  !isHidden,
-                  alpha > 0.01,
-                  bounds.contains(point)
-            else { return nil }
-
-            return interactionTarget(at: point, event: event)
+            isUserInteractionEnabled && !isHidden && alpha > 0.01 && bounds.contains(point) ? interactionTarget(at: point, event: event) : nil
         }
     #elseif canImport(AppKit)
-        func interactionTarget(at point: CGPoint) -> NSView? {
-            for button in barButtons where !button.isHidden {
-                let buttonPoint = button.convert(point, from: self)
-                guard button.bounds.contains(buttonPoint) else { continue }
-                return button.hitTest(buttonPoint) ?? button
-            }
-
-            let textPoint = textView.convert(point, from: self)
-            if textView.bounds.contains(textPoint),
-               let target = textView.hitTest(textPoint)
-            {
-                return target
-            }
-
-            let scrollPoint = scrollView.convert(point, from: self)
-            if scrollView.bounds.contains(scrollPoint),
-               let documentView = scrollView.documentView,
-               documentView.bounds.width > scrollView.bounds.width + 1
-            {
-                return scrollView
-            }
-
-            return nil
-        }
-
+        override func viewDidChangeEffectiveAppearance() { super.viewDidChangeEffectiveAppearance(); applyBackgroundColors() }
+        override func layout() { super.layout(); performLayout(); updateLineNumberView() }
         override func hitTest(_ point: NSPoint) -> NSView? {
-            let localPoint = superview.map { convert(point, from: $0) } ?? point
-            guard !isHidden, bounds.contains(localPoint) else { return nil }
-            return interactionTarget(at: localPoint)
+            let local = superview.map { convert(point, from: $0) } ?? point
+            return !isHidden && bounds.contains(local) ? interactionTarget(at: local) : nil
         }
     #endif
+
+    func interactionTarget(at point: CGPoint, event: PlatformEvent? = nil) -> PlatformView? {
+        for button in barButtons where !button.isHidden {
+            if let target = button.hitTestChild(at: point, in: self, event: event, fallbackToSelf: true) { return target }
+        }
+        if let target = textView.hitTestChild(at: point, in: self, event: event) { return target }
+        let scrollPoint = scrollView.convert(point, from: self)
+        return scrollView.bounds.contains(scrollPoint) && scrollView.canScrollHorizontally ? scrollView : nil
+    }
 
     override var intrinsicContentSize: CGSize {
-        let labelSize = languageLabel.intrinsicContentSize
+        let labelSize = languageLabel.intrinsicContentSize, textSize = textView.intrinsicContentSize
         let barHeight = labelSize.height + CodeViewConfiguration.barPadding * 2
-        let textSize = textView.intrinsicContentSize
-        let supposedHeight = CodeViewConfiguration.intrinsicHeight(lineCount: cachedLineCount, theme: theme)
-
-        let lineNumberWidth = lineNumberView.intrinsicContentSize.width
-
         return CGSize(
-            width: max(
-                labelSize.width + CodeViewConfiguration.barPadding * 2,
-                lineNumberWidth + textSize.width + CodeViewConfiguration.codePadding * 2,
-            ),
-            height: max(
-                barHeight + textSize.height + CodeViewConfiguration.codePadding * 2,
-                supposedHeight,
-            ),
+            width: max(labelSize.width + CodeViewConfiguration.barPadding * 2, lineNumberView.intrinsicContentSize.width + textSize.width + CodeViewConfiguration.codePadding * 2),
+            height: max(barHeight + textSize.height + CodeViewConfiguration.codePadding * 2, CodeViewConfiguration.intrinsicHeight(lineCount: cachedLineCount, theme: theme)),
         )
     }
 
-    #if canImport(UIKit)
-        @objc func handleCopy(_: UIButton) {
-            UIPasteboard.general.string = content
-            #if !os(visionOS)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            #endif
-            showCopyFeedback()
+    private func performLayout() {
+        let labelSize = languageLabel.intrinsicContentSize
+        let barHeight = max(languageLabel.lineHeight, labelSize.height) + CodeViewConfiguration.barPadding * 2
+        barView.frame = CGRect(x: 0, y: 0, width: bounds.width, height: barHeight)
+        languageLabel.frame = CGRect(origin: CGPoint(x: CodeViewConfiguration.barPadding, y: CodeViewConfiguration.barPadding), size: labelSize)
+
+        let buttonSize = CGSize(width: TableTitleBar.buttonWidth, height: 44)
+        previewButton.isHidden = previewAction == nil
+        var trailing = barView.bounds.width - 4
+        for button in barButtons where !button.isHidden {
+            trailing -= buttonSize.width
+            button.applyFrame(CGRect(x: trailing, y: (barView.bounds.height - buttonSize.height) / 2, width: buttonSize.width, height: buttonSize.height))
         }
 
-        @objc func handlePreview(_: UIButton) {
-            #if !os(visionOS)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
-            #endif
-            previewAction?(language, textView.attributedText)
-        }
+        let gutterWidth = lineNumberView.intrinsicContentSize.width
+        lineNumberView.frame = CGRect(x: 0, y: barHeight, width: gutterWidth, height: bounds.height - barHeight)
+        scrollView.frame = CGRect(x: gutterWidth, y: barHeight, width: bounds.width - gutterWidth, height: bounds.height - barHeight)
 
-        @objc func handleExpand(_: UIButton) {
-            CodeSheetPresenter.present(self)
-        }
-    #elseif canImport(AppKit)
-        @objc func handleCopy(_: Any?) {
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(content, forType: .string)
-            showCopyFeedback()
-        }
-
-        @objc func handlePreview(_: Any?) {
-            previewAction?(language, textView.attributedText)
-        }
-
-        @objc func handleExpand(_: Any?) {
-            CodeSheetPresenter.present(self)
-        }
-    #endif
+        let textSize = textView.intrinsicContentSize, pad = CodeViewConfiguration.codePadding
+        #if canImport(UIKit)
+            let origin = CGPoint(x: pad, y: pad)
+        #elseif canImport(AppKit)
+            let origin = CGPoint.zero
+        #endif
+        textView.frame = CGRect(origin: origin, size: CGSize(width: max(scrollView.bounds.width - pad * 2, textSize.width), height: textSize.height))
+        #if canImport(UIKit)
+            scrollView.contentSize = CGSize(width: textView.frame.width + pad * 2, height: 0)
+        #endif
+    }
 
     func updateLineNumberView() {
-        let font = theme.fonts.code
-
-        let textViewContentHeight = textView.intrinsicContentSize.height
-
         lineNumberView.configure(
-            lineCount: cachedLineCount,
-            contentHeight: textViewContentHeight,
-            lineSpacing: CodeViewConfiguration.codeLineSpacing,
-            font: font,
-            textColor: theme.colors.body.withAlphaComponent(0.5),
+            lineCount: cachedLineCount, contentHeight: textView.intrinsicContentSize.height,
+            lineSpacing: CodeViewConfiguration.codeLineSpacing, font: theme.fonts.code, textColor: theme.colors.body.withAlphaComponent(0.5),
         )
+    }
 
-        lineNumberView.padding = .init(
-            top: CodeViewConfiguration.codePadding,
-            left: CodeViewConfiguration.lineNumberPadding,
-            bottom: CodeViewConfiguration.codePadding,
-            right: CodeViewConfiguration.lineNumberPadding,
-        )
+    func showCopyFeedback() {
+        copyButton.setBarSymbol(TableSymbol.copied)
+        schedule(#selector(resetCopyFeedback), after: Self.copyFeedbackDuration)
+    }
+
+    @objc func resetCopyFeedback() {
+        cancelScheduled(#selector(resetCopyFeedback))
+        copyButton.setBarSymbol(TableSymbol.copy)
+    }
+
+    func reloadActions() {
+        actions = actionProvider?.codeBlockActions(forLanguage: language.isEmpty ? nil : language) ?? []
+        actionButtons.forEach { $0.removeFromSuperview() }
+        actionButtons = actions.indices.map { idx in
+            let button = PlatformButton.makeBarButton()
+            configureBarButton(button, symbol: actions[idx].systemImage, title: actions[idx].title, action: #selector(handleAction(_:)), tag: idx)
+            return button
+        }
+        markNeedsLayout()
+    }
+
+    @objc func handleCopy(_: Any?) { FileExporter.copy(content, notify: true); showCopyFeedback() }
+    @objc func handleExpand(_: Any?) { CodeSheetPresenter.present(self) }
+
+    @objc func handlePreview(_: Any?) {
+        #if canImport(UIKit) && !os(visionOS)
+            UINotificationFeedbackGenerator().notificationOccurred(.success)
+        #endif
+        previewAction?(language, textView.attributedText)
+    }
+
+    @objc func handleAction(_ sender: Any?) {
+        guard let tag = (sender as? PlatformView)?.tag, actions.indices.contains(tag) else { return }
+        actions[tag].handler(CodeBlock(language: language.isEmpty ? nil : language, content: content))
     }
 }
 
 extension CodeView: TextLabel.AttachmentRepresentable {
-    func attributedStringRepresentation() -> NSAttributedString {
-        textView.attributedText
+    func attributedStringRepresentation() -> NSAttributedString { textView.attributedText }
+}
+
+private extension PlatformButton {
+    static func makeBarButton() -> PlatformButton {
+        #if canImport(UIKit)
+            UIButton()
+        #elseif canImport(AppKit)
+            NSButton(title: "", target: nil, action: nil)
+        #endif
+    }
+
+    func configureBarButton(symbol: String, title: String?, target: AnyObject, action: Selector, tag: Int) {
+        setBarSymbol(symbol, accessibility: title); self.tag = tag
+        #if canImport(UIKit)
+            tintColor = .label; accessibilityLabel = title; addTarget(target, action: action, for: .touchUpInside)
+        #elseif canImport(AppKit)
+            self.target = target; self.action = action; bezelStyle = .inline; isBordered = false; contentTintColor = .labelColor; toolTip = title
+        #endif
+    }
+
+    func setBarSymbol(_ name: String, accessibility: String? = nil) {
+        #if canImport(UIKit)
+            setImage(UIImage(systemName: name, withConfiguration: UIImage.SymbolConfiguration(scale: .small)), for: .normal)
+        #elseif canImport(AppKit)
+            image = NSImage(systemSymbolName: name, accessibilityDescription: accessibility)
+        #endif
     }
 }
