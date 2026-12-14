@@ -572,7 +572,7 @@ if violations:
     sys.exit(1)
 PY
 
-# Check 10: swiftlint
+# Check 11: swiftlint
 SWIFTLINT_STATE="ran"
 if command -v swiftlint >/dev/null 2>&1; then
     if [ -f "$TARGET_ROOT/.swiftlint.yml" ]; then
