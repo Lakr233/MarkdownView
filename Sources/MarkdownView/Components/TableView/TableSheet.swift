@@ -185,10 +185,4 @@ struct TableSheetContent {
             tableView.frame = CGRect(x: margin, y: margin, width: width, height: height)
         }
     }
-
-    private final class FlippedView: NSView {
-        override nonisolated var isFlipped: Bool {
-            true
-        }
-    }
 #endif
