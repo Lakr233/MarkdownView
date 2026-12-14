@@ -36,7 +36,6 @@ let package = Package(
                 "MarkdownParser",
                 "SwiftMath",
                 "LRUCache",
-                .product(name: "DequeModule", package: "swift-collections"),
                 .product(name: "OrderedCollections", package: "swift-collections"),
             ],
             resources: [.process("Resources")],
