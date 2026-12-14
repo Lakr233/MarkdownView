@@ -182,4 +182,17 @@ struct MarkdownViewHostingTests {
             #expect(view.frame.height > initialHeight)
         }
     #endif
+
+    @Test
+    func `boundingSize is deterministic across repeated widths and updates when content grows`() {
+        let view = RenderProbe.view(Self.wrappingParagraph, width: 480)
+        let wide1 = view.boundingSize(for: 480)
+        let wide2 = view.boundingSize(for: 480)
+        let narrow = view.boundingSize(for: 200)
+        #expect(wide1 == wide2)
+        #expect(narrow.height > wide1.height)
+
+        RenderProbe.show(Self.wrappingParagraph + "\n\n" + Self.wrappingParagraph, in: view, width: 480)
+        #expect(view.boundingSize(for: 480).height > wide1.height)
+    }
 }

@@ -27,7 +27,7 @@ Add the following to your `Package.swift` file:
 
 ```swift
 dependencies: [
-    .package(url: "https://github.com/Lakr233/MarkdownView", from: "4.1.0"),
+    .package(url: "https://github.com/Lakr233/MarkdownView", from: "4.9.1"),
 ]
 ```
 
@@ -145,7 +145,7 @@ WatchMarkdownView(markdown: "# Hello World")
 
 ## Migrating to 4.0
 
-MarkdownView 4.0 adopts Litext 2.0 and renames the core API. Deprecated shims are provided for one release:
+MarkdownView 4.x adopts Litext 3.7 and renames the core API. Deprecated 3.x shims remain available for migration:
 
 | 3.x | 4.0 |
 | --- | --- |
@@ -156,7 +156,7 @@ MarkdownView 4.0 adopts Litext 2.0 and renames the core API. Deprecated shims ar
 | `markdownTextView.textView` | `markdownTextView.textLabelView` |
 | `ParseResult.render(theme:)` (two overloads) | `renderedContent(theme:)` / `highlightMaps(theme:)` |
 
-New: `setMarkdown(_ text: String)` parses and displays a markdown string in one call; `MarkdownContent(markdown:theme:locale:)` does the same for content objects.
+New: `setMarkdown(_ text: String)` parses and displays a markdown string in one call; `MarkdownContent(markdown:theme:locale:isStreaming:)` does the same for content objects.
 
 ## Example
 

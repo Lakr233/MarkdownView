@@ -540,6 +540,31 @@ if watch_dir.exists():
                 )
 
 
+# Check 10: nonisolated-static-constants (prevents Swift 6 @MainActor default-arg isolation traps)
+MAIN_ACTOR_TYPE_RE = re.compile(
+    r"@MainActor\s+(?:(?:public|internal|private|fileprivate|package|open|final)\s+)*(?:enum|struct|class)\s+(?P<name>[A-Za-z_]\w*)[^{]*\{"
+)
+SCALAR_STATIC_LET_RE = re.compile(
+    r"^\s*(?:(?:public|internal|private|fileprivate|package)\s+)?static\s+let\s+[A-Za-z_]\w*\s*:\s*(?:CGFloat|Int|Double|Float|Bool|String|TimeInterval)\s*="
+)
+for path in all_swift_files:
+    stripped = stripped_cache[path]
+    for tm in MAIN_ACTOR_TYPE_RE.finditer(stripped):
+        open_brace = stripped.find("{", tm.start())
+        body, _ = extract_balanced(stripped, open_brace, "{", "}")
+        body_start_line = line_number_at(stripped, open_brace)
+        for rel_idx, line in enumerate(body.splitlines()):
+            if "nonisolated" in line:
+                continue
+            if SCALAR_STATIC_LET_RE.match(line):
+                add_violation(
+                    path,
+                    body_start_line + rel_idx,
+                    "nonisolated-static-constants",
+                    f"Pure scalar 'static let' inside @MainActor type '{tm.group('name')}' must be 'nonisolated' so nonisolated callers/default args compile under Swift 6",
+                )
+
+
 for rel, lineno, check, message in sorted(violations):
     print(f"{rel}:{lineno}: [{check}] {message}")
 
@@ -569,7 +594,7 @@ if [ "$STATUS" -ne 0 ]; then
 fi
 
 if [ "$SWIFTLINT_STATE" = "ran" ]; then
-    echo "[*] lint passed (10 checks)"
+    echo "[*] lint passed (11 checks)"
 else
-    echo "[*] lint passed (9 checks; swiftlint skipped)"
+    echo "[*] lint passed (10 checks; swiftlint skipped)"
 fi

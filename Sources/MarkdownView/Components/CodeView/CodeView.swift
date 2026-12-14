@@ -30,7 +30,7 @@ enum CodeViewConfiguration {
 }
 
 final class CodeView: FlippedView {
-    static let copyFeedbackDuration: TimeInterval = 1.5
+    nonisolated static let copyFeedbackDuration: TimeInterval = 1.5
 
     private var needsTextRebuild = false, cachedLineCount = 1, highlightedContent = ""
     var highlightKey: Int?

@@ -7,8 +7,8 @@ extension NSAttributedString.Key {
 /// Inline code rendered as a rounded pill with shared empty-copy spacers.
 @MainActor
 enum InlineCode {
-    static let horizontalInset: CGFloat = 4, wrappedEndInset: CGFloat = 2
-    static let verticalInset: CGFloat = 1, cornerRadius: CGFloat = 5
+    nonisolated static let horizontalInset: CGFloat = 4, wrappedEndInset: CGFloat = 2
+    nonisolated static let verticalInset: CGFloat = 1, cornerRadius: CGFloat = 5
 
     nonisolated static func isLineBreak(_ html: String) -> Bool {
         let tag = html.lowercased().filter { !$0.isWhitespace }

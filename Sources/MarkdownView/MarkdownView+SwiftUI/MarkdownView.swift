@@ -97,7 +97,7 @@ final class MarkdownViewCoordinator {
         weak var view: MarkdownTextView?
     }
 
-    static let throttleInterval: TimeInterval = 1 / 20
+    nonisolated static let throttleInterval: TimeInterval = 1 / 20
 
     var lastText: String = ""
     var lastIsStreaming = false

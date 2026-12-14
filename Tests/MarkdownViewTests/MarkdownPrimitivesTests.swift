@@ -110,4 +110,18 @@ struct MarkdownPrimitivesTests {
         #expect(sawMark)
         #expect(sawInlineCode)
     }
+
+    @Test
+    func `Default theme and derived system dynamic colors preserve value equality`() {
+        #expect(MarkdownTheme() == MarkdownTheme())
+        #expect(PlatformColor.defaultLabel.withAlphaComponent(0.1) == PlatformColor.defaultLabel.withAlphaComponent(0.1))
+        #expect(InlineCode.cornerRadius == 5 && CodeView.copyFeedbackDuration == 1.5)
+        #if canImport(AppKit) && !targetEnvironment(macCatalyst)
+            let dynamic = PlatformColor(light: 0x112233, dark: 0xDDEEFF)
+            var lightRed: CGFloat = 0, darkRed: CGFloat = 0
+            NSAppearance(named: .aqua)?.performAsCurrentDrawingAppearance { lightRed = dynamic.usingColorSpace(.sRGB)?.redComponent ?? 0 }
+            NSAppearance(named: .darkAqua)?.performAsCurrentDrawingAppearance { darkRed = dynamic.usingColorSpace(.sRGB)?.redComponent ?? 0 }
+            #expect(darkRed > lightRed + 0.5)
+        #endif
+    }
 }
