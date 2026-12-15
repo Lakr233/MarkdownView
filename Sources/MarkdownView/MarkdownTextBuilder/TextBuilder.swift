@@ -242,7 +242,7 @@ struct TextBuilder {
 
     private mutating func processBlock(_ node: MarkdownBlockNode, subviews: inout [PlatformView], needsFixAttributes: inout Bool) -> NSAttributedString {
         switch node {
-        case let .heading(_, contents): processHeading(contents: contents, needsFixAttributes: &needsFixAttributes)
+        case let .heading(level, contents): processHeading(level: level, contents: contents, needsFixAttributes: &needsFixAttributes)
         case let .paragraph(contents): processParagraph(contents: contents, needsFixAttributes: &needsFixAttributes)
         case .bulletedList, .numberedList, .taskList: processList(node, needsFixAttributes: &needsFixAttributes)
         case .thematicBreak: processThematicBreak()
@@ -252,13 +252,16 @@ struct TextBuilder {
         }
     }
 
-    private func processHeading(contents: [MarkdownInlineNode], needsFixAttributes: inout Bool) -> NSAttributedString {
-        let style = RenderCaches.paragraphStyle(paragraphSpacing: theme.spacings.paragraph, paragraphSpacingBefore: theme.spacings.headingBefore, lineSpacing: 4)
+    private func processHeading(level: Int, contents: [MarkdownInlineNode], needsFixAttributes: inout Bool) -> NSAttributedString {
+        func scale(_ scales: [CGFloat]) -> CGFloat? { scales.isEmpty ? nil : scales[min(max(level - 1, 0), scales.count - 1)] }
+        let headingFont = scale(theme.fonts.headingScales).map { theme.fonts.title.withSize(theme.fonts.body.pointSize * $0) } ?? theme.fonts.title
+        let before = theme.spacings.headingBefore * (scale(theme.spacings.headingBeforeScales) ?? 1)
+        let style = RenderCaches.paragraphStyle(paragraphSpacing: theme.spacings.paragraph, paragraphSpacingBefore: before, lineSpacing: 4)
         return paragraph(style: style) {
             let string = contents.render(theme: theme, context: context, decoration: inlineTextDecoration, needsFixAttributes: &needsFixAttributes)
             string.enumerateAttribute(.font, in: NSRange(location: 0, length: string.length), options: []) { value, range, _ in
                 guard (value as? PlatformFont) != theme.fonts.codeInline else { return }
-                string.addAttribute(.font, value: theme.fonts.title, range: range)
+                string.addAttribute(.font, value: headingFont, range: range)
             }
             MarkdownContentLocale.resolveFonts(in: string, fallbackLocale: context.locale)
             return string
