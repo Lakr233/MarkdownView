@@ -11,6 +11,9 @@ public struct MarkdownTheme: Equatable, @unchecked Sendable {
         public var largeTitle: PlatformFont
         public var title: PlatformFont
         public var footnote: PlatformFont
+        /// Heading size per level (h1 first) as a multiple of `body`; empty keeps every heading at `title`.
+        /// A level past the end uses the last entry.
+        public var headingScales: [CGFloat] = []
 
         public init() {
             let body = PlatformFont.defaultBody
@@ -54,6 +57,9 @@ public struct MarkdownTheme: Equatable, @unchecked Sendable {
         public var cell: CGFloat = 32
         public var paragraph: CGFloat = 16
         public var headingBefore: CGFloat = 16
+        /// Multiplier on `headingBefore` per level (h1 first); empty keeps it the same for every level.
+        /// A level past the end uses the last entry.
+        public var headingBeforeScales: [CGFloat] = []
     }
 
     public struct Sizes: Equatable, Sendable {
