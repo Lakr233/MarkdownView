@@ -16,6 +16,13 @@ private struct SyntaxScanner {
     private(set) var map: CodeHighlighter.HighlightMap = [:]
     private var index = 0, atLineStart = true, expectsDeclaredName = false
 
+    // Explicit, because the private stored properties above make the implicit
+    // memberwise initializer private on Swift 6.2 (Xcode 26) toolchains.
+    init(units: UnsafeBufferPointer<UInt16>, language: SyntaxLanguage) {
+        self.units = units
+        self.language = language
+    }
+
     mutating func scan() {
         switch language.mode { case .code: scanCode(); case .markup: scanMarkup(); case .diff: scanDiff() }
     }
