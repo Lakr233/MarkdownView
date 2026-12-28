@@ -58,6 +58,17 @@ With custom theme:
 MarkdownView("# Hello World", theme: .default)
 ```
 
+Primary link taps and clicks open through SwiftUI's `openURL` environment action by default. To handle them yourself (including non-URL destinations, range, and tap location):
+
+```swift
+MarkdownView("Visit [Apple](https://apple.com)")
+    .linkHandler { payload, _, _ in
+        // handle LinkPayload.url(URL) or LinkPayload.string(String)
+    }
+```
+
+On macOS, right-clicking a link and choosing **Open Link** uses the system context-menu action directly rather than `linkHandler` or `openURL`.
+
 ### UIKit / AppKit
 
 One-shot rendering:

@@ -11,6 +11,7 @@ public struct MarkdownView: View {
     let contentSource: ContentSource
     public var theme: MarkdownTheme
     var isStreaming: Bool?
+    var linkHandler: ((LinkPayload, NSRange, CGPoint) -> Void)?
 
     public init(_ text: String, theme: MarkdownTheme = .default) {
         contentSource = .text(text)
@@ -23,13 +24,24 @@ public struct MarkdownView: View {
     }
 
     public var body: some View {
-        MarkdownViewRepresentable(contentSource: contentSource, theme: theme, isStreaming: isStreaming)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+        MarkdownViewRepresentable(
+            contentSource: contentSource,
+            theme: theme,
+            isStreaming: isStreaming,
+            linkHandler: linkHandler,
+        )
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 
     public func streaming(_ isStreaming: Bool = true) -> MarkdownView {
         var view = self
         view.isStreaming = isStreaming
+        return view
+    }
+
+    public func linkHandler(_ handler: ((LinkPayload, NSRange, CGPoint) -> Void)?) -> MarkdownView {
+        var view = self
+        view.linkHandler = handler
         return view
     }
 }
@@ -39,12 +51,14 @@ private struct MarkdownViewRepresentable {
     let contentSource: MarkdownView.ContentSource
     let theme: MarkdownTheme
     let isStreaming: Bool?
+    let linkHandler: ((LinkPayload, NSRange, CGPoint) -> Void)?
 
     func makeCoordinator() -> MarkdownViewCoordinator { MarkdownViewCoordinator() }
 
-    func createMarkdownTextView() -> MarkdownTextView {
+    func createMarkdownTextView(coordinator: MarkdownViewCoordinator) -> MarkdownTextView {
         let view = isStreaming == nil ? MarkdownTextView() : MarkdownStreamView()
         view.applyWithoutRebuilding(theme: theme)
+        view.linkHandler = coordinator.linkDispatch.handle
         view.setContentHuggingPriority(.required, for: .vertical)
         view.setContentCompressionResistancePriority(.required, for: .vertical)
         view.setContentHuggingPriority(.defaultLow, for: .horizontal)
@@ -52,7 +66,9 @@ private struct MarkdownViewRepresentable {
         return view
     }
 
-    func updateMarkdownTextView(_ view: MarkdownTextView, coordinator: MarkdownViewCoordinator) {
+    func updateMarkdownTextView(_ view: MarkdownTextView, openURL: OpenURLAction, coordinator: MarkdownViewCoordinator) {
+        coordinator.linkDispatch.linkHandler = linkHandler
+        coordinator.linkDispatch.openURL = openURL
         (view as? MarkdownStreamView)?.isStreaming = isStreaming ?? false
         switch contentSource {
         case let .text(text):
@@ -76,20 +92,42 @@ private struct MarkdownViewRepresentable {
 
 #if canImport(UIKit)
     extension MarkdownViewRepresentable: UIViewRepresentable {
-        func makeUIView(context _: Context) -> MarkdownTextView { createMarkdownTextView() }
-        func updateUIView(_ uiView: MarkdownTextView, context: Context) { updateMarkdownTextView(uiView, coordinator: context.coordinator) }
+        func makeUIView(context: Context) -> MarkdownTextView { createMarkdownTextView(coordinator: context.coordinator) }
+        func updateUIView(_ uiView: MarkdownTextView, context: Context) { updateMarkdownTextView(uiView, openURL: context.environment.openURL, coordinator: context.coordinator) }
         func sizeThatFits(_ proposal: ProposedViewSize, uiView: MarkdownTextView, context: Context) -> CGSize? { context.coordinator.sizeThatFits(proposal, for: uiView) }
     }
 #elseif canImport(AppKit)
     extension MarkdownViewRepresentable: NSViewRepresentable {
-        func makeNSView(context _: Context) -> MarkdownTextView { createMarkdownTextView() }
-        func updateNSView(_ nsView: MarkdownTextView, context: Context) { updateMarkdownTextView(nsView, coordinator: context.coordinator) }
+        func makeNSView(context: Context) -> MarkdownTextView { createMarkdownTextView(coordinator: context.coordinator) }
+        func updateNSView(_ nsView: MarkdownTextView, context: Context) { updateMarkdownTextView(nsView, openURL: context.environment.openURL, coordinator: context.coordinator) }
         func sizeThatFits(_ proposal: ProposedViewSize, nsView: MarkdownTextView, context: Context) -> CGSize? { context.coordinator.sizeThatFits(proposal, for: nsView) }
     }
 #endif
 
 @MainActor
 final class MarkdownViewCoordinator {
+    @MainActor
+    final class LinkDispatch {
+        var linkHandler: ((LinkPayload, NSRange, CGPoint) -> Void)?
+        var openURL: OpenURLAction?
+
+        func handle(_ payload: LinkPayload, range: NSRange, at point: CGPoint) {
+            if let linkHandler {
+                linkHandler(payload, range, point)
+                return
+            }
+            guard let url = Self.url(from: payload) else { return }
+            openURL?(url)
+        }
+
+        private static func url(from payload: LinkPayload) -> URL? {
+            switch payload {
+            case let .url(url): url
+            case let .string(string): URL(string: string)
+            }
+        }
+    }
+
     private struct PendingUpdate {
         let text: String
         let theme: MarkdownTheme
@@ -106,6 +144,7 @@ final class MarkdownViewCoordinator {
     var lastParsedText: String = ""
     var lastParseResult: MarkdownParser.ParseResult?
     var width: CGFloat = 0
+    let linkDispatch = LinkDispatch()
 
     private let scheduler = CoalescingScheduler<PendingUpdate>()
     private var hasApplied = false
